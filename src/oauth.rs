@@ -22,8 +22,8 @@
 /// `PHEXT_EDITORS` remains the bootstrap list.
 ///
 /// `Gate` is the piece the HTTP servers use: `route()` answers the
-/// `/api/session` and `/api/auth/*` endpoints, `admit()` decides whether
-/// any other request may proceed.
+/// `/api/session`, `/api/ee`, and `/api/auth/*` endpoints, `admit()`
+/// decides whether any other request may proceed.
 ///
 /// `Gate::enable_local` is the phext-edit `--local` switch. It stays off
 /// unless that method is called: no environment variable and no request
@@ -1648,11 +1648,12 @@ impl Gate {
         lines
     }
 
-    /// Handles `/api/session` and `/api/auth/*`. Returns None for other paths.
+    /// Handles `/api/session`, `/api/ee`, and `/api/auth/*`. Returns None for other paths.
     pub fn route(&self, method: &str, path: &str, headers: &HashMap<String, String>) -> Option<Reply> {
         let (route, query) = path.split_once('?').unwrap_or((path, ""));
         let reply = match (method, route) {
             ("GET", "/api/session") => self.session_view(headers),
+            ("GET", "/api/ee") => Self::ee_view(&query_map(query)),
             ("POST", "/api/auth/logout") => self.logout(headers),
             // The desktop exchange: the one assertion this server
             // ever takes back. Its credential rides in headers (the
@@ -1771,6 +1772,42 @@ impl Gate {
             "handle": field(|s| &s.handle),
             "name": field(|s| &s.name),
             "csrf": field(|s| &s.csrf),
+        }))
+    }
+
+    /// `/api/ee`: converts between unix seconds, ISO 8601 datetimes,
+    /// and Exocortical Epochs. Exactly one of `ts`, `iso`, or `ee`
+    /// names the instant (for `ee`, the epoch's first second); the
+    /// reply carries the instant in every form plus the span of the
+    /// epoch containing it. Pure arithmetic — no session, no state —
+    /// so the gate answers it ahead of `admit`, like the session
+    /// view, and `read_only_request` already counts it a read.
+    fn ee_view(query: &HashMap<String, String>) -> Reply {
+        let unix = match (query.get("ts"), query.get("iso"), query.get("ee")) {
+            (Some(ts), None, None) => match ts.parse::<i64>() {
+                Ok(unix) => unix,
+                Err(_) => return Reply::error(400, "ts must be a unix timestamp (integer seconds)"),
+            },
+            (None, Some(iso), None) => match parse_iso8601(iso) {
+                Some(unix) => unix,
+                None => return Reply::error(400, "iso must be an ISO 8601 datetime"),
+            },
+            (None, None, Some(ee)) => match ee.parse::<i64>() {
+                Ok(ee) => match ee_span(ee) {
+                    Some((start, _)) => start,
+                    None => return Reply::error(400, "ee is out of range"),
+                },
+                Err(_) => return Reply::error(400, "ee must be an integer"),
+            },
+            _ => return Reply::error(400, "pass exactly one of ts, iso, or ee"),
+        };
+        let (ee, start, end) = ee_parts(unix);
+        Reply::json(200, json!({
+            "unix": unix,
+            "iso": iso8601_utc(unix),
+            "ee": ee,
+            "ee_start_unix": start,
+            "ee_end_unix": end,
         }))
     }
 
@@ -2189,6 +2226,171 @@ fn cookie_value(header: &str, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+// ── Exocortical Epochs ───────────────────────────────────────────────
+//
+// EE 1 opens 2026-11-22 00:00:00 CST (UTC−06:00) = unix 1795327200, and
+// each epoch spans 420 s: EE(t) = floor((t − 1795327200) / 420) + 1.
+// The formula runs for every t — instants before the anchor land in
+// epochs ≤ 0, computed, never clamped. The crate carries no date/time
+// dependency, so the ISO 8601 handling below is a small strict
+// std-only implementation covering the shapes a phext tool meets.
+
+const EE_ANCHOR_UNIX: i64 = 1_795_327_200;
+const EE_SPAN_SECONDS: i64 = 420;
+
+/// The epoch containing `unix`, and that epoch's [start, end) span.
+fn ee_parts(unix: i64) -> (i64, i64, i64) {
+    let rel = unix as i128 - EE_ANCHOR_UNIX as i128;
+    let idx = rel.div_euclid(EE_SPAN_SECONDS as i128);
+    let start = EE_ANCHOR_UNIX as i128 + idx * EE_SPAN_SECONDS as i128;
+    ((idx + 1) as i64, start as i64, (start + EE_SPAN_SECONDS as i128) as i64)
+}
+
+/// The [start, end) unix span of epoch `ee`; None when the span falls
+/// outside the representable unix range.
+fn ee_span(ee: i64) -> Option<(i64, i64)> {
+    let start = EE_ANCHOR_UNIX as i128 + (ee as i128 - 1) * EE_SPAN_SECONDS as i128;
+    let end = start + EE_SPAN_SECONDS as i128;
+    Some((i64::try_from(start).ok()?, i64::try_from(end).ok()?))
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// The civil date for days since 1970-01-01 (Hinnant's inverse).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+/// `unix` as an ISO 8601 UTC datetime, e.g. `2026-11-22T06:00:00Z`.
+fn iso8601_utc(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
+fn take_digits(bytes: &[u8], at: &mut usize, count: usize) -> Option<i64> {
+    let mut value: i64 = 0;
+    for _ in 0..count {
+        let byte = *bytes.get(*at)?;
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + (byte - b'0') as i64;
+        *at += 1;
+    }
+    Some(value)
+}
+
+/// Parses an ISO 8601 datetime to unix seconds. Grammar: `YYYY-MM-DD`,
+/// an optional time (`T`, `t`, or space, then `HH:MM`, optional `:SS`,
+/// optional `.fff` fraction), and an optional zone (`Z`/`z`, or
+/// `±HH:MM`, `±HHMM`, `±HH`). A missing zone is UTC. Anything outside
+/// the grammar or the calendar (2023-02-29, hour 25) is None.
+fn parse_iso8601(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    let year = take_digits(bytes, &mut at, 4)?;
+    if bytes.get(at) != Some(&b'-') {
+        return None;
+    }
+    at += 1;
+    let month = take_digits(bytes, &mut at, 2)?;
+    if bytes.get(at) != Some(&b'-') {
+        return None;
+    }
+    at += 1;
+    let day = take_digits(bytes, &mut at, 2)?;
+    let (mut hour, mut minute, mut second) = (0i64, 0i64, 0i64);
+    let mut offset: i64 = 0;
+    if at < bytes.len() {
+        match bytes[at] {
+            b'T' | b't' | b' ' => at += 1,
+            _ => return None,
+        }
+        hour = take_digits(bytes, &mut at, 2)?;
+        if bytes.get(at) != Some(&b':') {
+            return None;
+        }
+        at += 1;
+        minute = take_digits(bytes, &mut at, 2)?;
+        if bytes.get(at) == Some(&b':') {
+            at += 1;
+            second = take_digits(bytes, &mut at, 2)?;
+            if bytes.get(at) == Some(&b'.') {
+                at += 1;
+                let start = at;
+                while at < bytes.len() && bytes[at].is_ascii_digit() {
+                    at += 1;
+                }
+                if at == start {
+                    return None;
+                }
+            }
+        }
+        match bytes.get(at).copied() {
+            None => {}
+            Some(b'Z') | Some(b'z') => at += 1,
+            Some(sign @ (b'+' | b'-')) => {
+                at += 1;
+                let oh = take_digits(bytes, &mut at, 2)?;
+                let om = if bytes.get(at) == Some(&b':') {
+                    at += 1;
+                    take_digits(bytes, &mut at, 2)?
+                } else if at < bytes.len() && bytes[at].is_ascii_digit() {
+                    take_digits(bytes, &mut at, 2)?
+                } else {
+                    0
+                };
+                if oh > 14 || om > 59 {
+                    return None;
+                }
+                offset = (if sign == b'-' { -1 } else { 1 }) * (oh * 3600 + om * 60);
+            }
+            _ => return None,
+        }
+    }
+    if at != bytes.len() {
+        return None;
+    }
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day < 1 || day > days_in_month[(month - 1) as usize] {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month as u32, day as u32);
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
 
 fn query_map(query: &str) -> HashMap<String, String> {
@@ -3048,6 +3250,7 @@ mod tests {
             "/api/zoom/y/1.1.1",
             "/api/zoom/x/1.1.1/1.1.1",
             "/api/media/abc",
+            "/api/ee",
         ] {
             assert!(gate.admit("GET", route, &anon).is_ok(), "GET {route} should be open");
             assert!(gate.admit("HEAD", route, &anon).is_ok(), "HEAD {route} should be open");
@@ -3080,6 +3283,68 @@ mod tests {
         let write = headers(&[("cookie", &cookie), ("x-csrf-token", TEST_CSRF)]);
         assert!(gate.admit("POST", "/api/update", &write).is_ok());
         assert!(gate.admit("POST", "/api/save", &write).is_ok());
+    }
+
+    #[test]
+    fn ee_math_uses_the_anchor_and_a_420_second_span() {
+        // EE 1 = 2026-11-22 00:00:00 CST = unix 1795327200.
+        assert_eq!(ee_parts(1_795_327_200).0, 1);
+        assert_eq!(ee_parts(1_795_327_619).0, 1);
+        assert_eq!(ee_parts(1_795_327_620).0, 2);
+        // Before the anchor the same formula runs: no clamping.
+        assert_eq!(ee_parts(0).0, -4_274_588);
+        assert_eq!(ee_parts(0), (-4_274_588, -180, 240));
+        assert_eq!(ee_span(1), Some((1_795_327_200, 1_795_327_620)));
+        assert_eq!(ee_span(-4_274_588), Some((-180, 240)));
+    }
+
+    #[test]
+    fn ee_iso8601_parses_and_formats() {
+        assert_eq!(iso8601_utc(1_795_327_200), "2026-11-22T06:00:00Z");
+        assert_eq!(iso8601_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(parse_iso8601("2026-11-22T06:00:00Z"), Some(1_795_327_200));
+        // The anchor in its own zone: midnight at UTC−06:00.
+        assert_eq!(parse_iso8601("2026-11-22T00:00:00-06:00"), Some(1_795_327_200));
+        // A missing zone is UTC; a bare date is midnight UTC.
+        assert_eq!(parse_iso8601("2026-11-22T06:00:00"), Some(1_795_327_200));
+        assert_eq!(parse_iso8601("2026-11-22"), Some(1_795_305_600));
+        assert_eq!(parse_iso8601("2024-02-29T12:00:00+05:30"), Some(1_709_188_200));
+        // Round trip, including instants before the unix epoch.
+        for t in [0, -180, 1_795_327_200, 1_795_327_620, 4_102_444_800] {
+            assert_eq!(parse_iso8601(&iso8601_utc(t)), Some(t), "{t}");
+        }
+        // Outside the grammar or the calendar.
+        for bad in ["", "not-a-date", "1795327200", "2026-13-22", "2023-02-29", "2026-11-22T25:00:00Z", "2026-11-22T06:00:00+15:00"] {
+            assert_eq!(parse_iso8601(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ee_route_answers_signed_out_and_validates() {
+        let gate = Gate::new(Oauth::closed(), Editors::default());
+        assert!(read_only_request("GET", "/api/ee"), "the conversion is a read");
+        let view = |path: &str| gate.route("GET", path, &headers(&[])).unwrap();
+        let body = |reply: &Reply| serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap();
+
+        let reply = view("/api/ee?ts=1795327200");
+        assert_eq!(reply.status, 200);
+        let v = body(&reply);
+        assert_eq!(v["unix"].as_i64(), Some(1_795_327_200));
+        assert_eq!(v["iso"].as_str(), Some("2026-11-22T06:00:00Z"));
+        assert_eq!(v["ee"].as_i64(), Some(1));
+        assert_eq!(v["ee_start_unix"].as_i64(), Some(1_795_327_200));
+        assert_eq!(v["ee_end_unix"].as_i64(), Some(1_795_327_620));
+
+        assert_eq!(body(&view("/api/ee?ts=1795327619"))["ee"].as_i64(), Some(1));
+        assert_eq!(body(&view("/api/ee?ts=1795327620"))["ee"].as_i64(), Some(2));
+        assert_eq!(body(&view("/api/ee?ts=0"))["ee"].as_i64(), Some(-4_274_588));
+        // Percent-encoded, as a browser sends it: the anchor at UTC−06:00.
+        assert_eq!(body(&view("/api/ee?iso=2026-11-22T00%3A00%3A00-06%3A00"))["ee"].as_i64(), Some(1));
+        assert_eq!(body(&view("/api/ee?ee=1"))["unix"].as_i64(), Some(1_795_327_200));
+
+        for bad in ["/api/ee", "/api/ee?ts=abc", "/api/ee?iso=not-a-date", "/api/ee?ee=x", "/api/ee?ts=1&iso=2026-11-22"] {
+            assert_eq!(view(bad).status, 400, "{bad}");
+        }
     }
 
     #[test]
