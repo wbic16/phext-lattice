@@ -1491,6 +1491,46 @@ fn reader_page_url(book: &str, page: &ReaderPage) -> String {
     }
 }
 
+/// The fragment router's map: every reader page's coordinate to
+/// its slug address, as a JSON object. Built from `reader_pages`
+/// on each request — there is no second, hand-maintained table —
+/// so a page added to the book routes itself with no code change.
+fn reader_fragment_map(book: &str, pages: &[ReaderPage]) -> String {
+    let mut out = String::from("{");
+    for (i, page) in pages.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let coord = serde_json::to_string(&page.coord.to_string()).unwrap_or_else(|_| "\"\"".to_string());
+        let url = serde_json::to_string(&reader_page_url(book, page)).unwrap_or_else(|_| "\"\"".to_string());
+        out.push_str(&coord);
+        out.push(':');
+        out.push_str(&url);
+    }
+    out.push('}');
+    out
+}
+
+/// The fragment router every reader page carries. Fragments never
+/// reach the server, so a legacy `#coordinate` address — the game's
+/// feedback door above all, which arrives as
+/// `/wiki/?from=game&ee=N#1.1.1/1.1.3/1.1.1` — can only be honoured
+/// in the browser: on load, if the fragment names a page of the
+/// book and that page is not the one being served, replace the
+/// location with that page's slug address, keeping the query
+/// string (`?sent=1`, `?from=game&ee=N`) across the hop. An empty
+/// fragment, a same-page anchor, or a coordinate that names no
+/// page does nothing. The front page's own coordinate maps to the
+/// book's root; served from the front page itself, the loop guard
+/// (`h === current`) makes it a no-op. Tiny and dependency-free.
+fn reader_fragment_router(book: &str, pages: &[ReaderPage], current: Option<libphext::phext::Coordinate>) -> String {
+    let map = reader_fragment_map(book, pages);
+    let current = current.map(|c| c.to_string()).unwrap_or_default();
+    let current_json = serde_json::to_string(&current).unwrap_or_else(|_| "\"\"".to_string());
+    format!(r##"<script>(function(){{var m={map};var h=location.hash?location.hash.slice(1):"";if(!h)return;var t=m[h];if(!t)return;if(h==={current_json})return;location.replace(t+location.search);}})();</script>
+"##)
+}
+
 /// What the reader chrome may show for the session asking: the
 /// Edit link rides only on an editor's session, the feedback form
 /// carries the session's CSRF token, and `sent` marks the
@@ -1649,6 +1689,7 @@ fn reader_page(catalog: &DemoCatalog, book: &str, coord: libphext::phext::Coordi
         format!("{} · {}", html_escape(&title), html_escape(&site_title))
     };
     let site = html_escape(&site_title);
+    let router = reader_fragment_router(book, &pages, Some(current));
     format!(
         r##"<!DOCTYPE html>
 <html lang="en">
@@ -1691,7 +1732,7 @@ main pre {{ font-family: inherit; text-align: center; line-height: 1.3; }}
 </header>
 <main>
 {edit_html}{body}{feedback_html}</main>
-</body>
+{router}</body>
 </html>
 "##
     )
@@ -1958,7 +1999,7 @@ fn reader_inline(line: &str, book: &str, media_base: &str, pages: &[ReaderPage])
 /// The chrome shared by the reader's generated pages (All Pages,
 /// Search): the same look as a reader page, the site home link, the
 /// search box, and the sign-in link for a signed-out visitor.
-fn reader_generated_page(book: &str, site_title: &str, doc_title: &str, view: &ReaderView, main_html: &str) -> String {
+fn reader_generated_page(book: &str, site_title: &str, doc_title: &str, view: &ReaderView, main_html: &str, router: &str) -> String {
     let site = html_escape(site_title);
     let signin_html = if view.signed_in {
         String::new()
@@ -2000,7 +2041,7 @@ main a {{ color: #38618c; }}
 </header>
 <main>
 {main_html}</main>
-</body>
+{router}</body>
 </html>
 "##
     )
@@ -2029,7 +2070,8 @@ fn reader_index_page(catalog: &DemoCatalog, book: &str, view: &ReaderView) -> St
     }
     let main_html = format!("<h1>All Pages</h1>\n<ul>\n{items}</ul>\n");
     let doc_title = format!("All Pages · {}", html_escape(&site_title));
-    reader_generated_page(book, &site_title, &doc_title, view, &main_html)
+    let router = reader_fragment_router(book, &pages, None);
+    reader_generated_page(book, &site_title, &doc_title, view, &main_html, &router)
 }
 
 /// The reader's search: every page whose text carries the query
@@ -2070,7 +2112,8 @@ fn reader_search_page(catalog: &DemoCatalog, book: &str, query: &str, view: &Rea
         }
     }
     let doc_title = format!("Search · {}", html_escape(&site_title));
-    reader_generated_page(book, &site_title, &doc_title, view, &main_html)
+    let router = reader_fragment_router(book, &pages, None);
+    reader_generated_page(book, &site_title, &doc_title, view, &main_html, &router)
 }
 
 /// The reader view for the session asking, if any.
@@ -15491,6 +15534,74 @@ mod demo_tests {
         let (status, body) = exchange(port, "GET /wiki/whats-new HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         assert_eq!(status, 200, "{body}");
         assert!(!body.contains("Edit this page"), "{body}");
+    }
+
+
+    #[test]
+    fn reader_fragment_router_routes_coordinate_fragments_to_slugs() {
+        // The fixture book, built the same way serve_reader_fixture
+        // builds it: front page, What's New, Feedback.
+        let mut fixture = MappedLattice::from_bytes(b"placeholder");
+        let _ = fixture.write_scroll(
+            parse_coordinate("1.1.1/1.1.1/1.1.1").unwrap(),
+            "# Test Wiki\n\nWelcome, traveler.\n\n## Pages in this wiki\n\n- [What's New](#1.1.1/1.1.2/1.1.1)\n- [Feedback](#1.1.1/1.1.3/1.1.1)\n".to_string(),
+        );
+        let _ = fixture.write_scroll(
+            parse_coordinate("1.1.1/1.1.2/1.1.1").unwrap(),
+            "# What's New\n\nFresh words about gravity.\n".to_string(),
+        );
+        let _ = fixture.write_scroll(
+            parse_coordinate("1.1.1/1.1.3/1.1.1").unwrap(),
+            "# Feedback\n\nLeave feedback and playtesting notes here, in your own words.\n".to_string(),
+        );
+        let catalog = DemoCatalog::load_example_wiki(fixture.to_phext_bytes());
+        let pages = reader_pages(&catalog);
+        let front = parse_coordinate("1.1.1/1.1.1/1.1.1").unwrap();
+        let view = ReaderView::default();
+        let html = reader_page(&catalog, "wiki", front, &view);
+
+        // (a) The served reader page carries the router, its loop
+        // guard and query preservation, and the coord-to-slug map —
+        // including the game's feedback door target.
+        assert!(html.contains("<script>(function()"), "{html}");
+        assert!(html.contains("location.hash"), "{html}");
+        assert!(html.contains("location.replace(t+location.search)"), "{html}");
+        assert!(html.contains("if(h===\"1.1.1/1.1.1/1.1.1\")return"), "front page loop guard: {html}");
+        assert!(html.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/feedback\""), "{html}");
+        assert!(html.contains("\"1.1.1/1.1.1/1.1.1\":\"/wiki/\""), "{html}");
+
+        // (b) The emitted map is exactly reader_pages() rendered as
+        // coord -> slug URL: no hand-maintained duplicate table.
+        let start = html.find("var m=").expect("router map present") + "var m=".len();
+        let end = html[start..].find(";var h=").expect("router map ends") + start;
+        let emitted: serde_json::Value = serde_json::from_str(&html[start..end]).unwrap();
+        let mut expected = serde_json::Map::new();
+        for page in &pages {
+            expected.insert(page.coord.to_string(), serde_json::Value::String(reader_page_url("wiki", page)));
+        }
+        assert_eq!(emitted, serde_json::Value::Object(expected));
+        assert_eq!(reader_fragment_map("wiki", &pages), html[start..end]);
+
+        // The Feedback page itself carries the router with its own
+        // coordinate as the loop guard, so arriving there by slug
+        // with the fragment still attached does not loop.
+        let feedback = parse_coordinate("1.1.1/1.1.3/1.1.1").unwrap();
+        let html = reader_page(&catalog, "wiki", feedback, &view);
+        assert!(html.contains("if(h===\"1.1.1/1.1.3/1.1.1\")return"), "{html}");
+        assert!(html.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/feedback\""), "{html}");
+
+        // The generated pages (All Pages) carry the router too,
+        // with no current page, so any page fragment routes.
+        let html = reader_index_page(&catalog, "wiki", &view);
+        assert!(html.contains("location.replace(t+location.search)"), "{html}");
+        assert!(html.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/feedback\""), "{html}");
+
+        // And over HTTP: the front page as actually served.
+        let (port, _dir) = serve_reader_fixture("google:sub-1");
+        let (status, body) = exchange(port, "GET /wiki/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/feedback\""), "{body}");
+        assert!(body.contains("location.replace(t+location.search)"), "{body}");
     }
 
     #[test]
