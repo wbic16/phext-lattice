@@ -1699,7 +1699,10 @@ main pre {{ font-family: inherit; text-align: center; line-height: 1.3; }}
 
 /// The Feedback page's form, in place of the old "open the book
 /// and edit a scroll" instructions: a fox name, a note, and a Send
-/// button, posting to the page's own address. The form renders for
+/// button, posting to `/{book}/feedback/submit` — under the reader's
+/// prefix route, never the exact `/wiki/feedback` address, which the
+/// public vhost answers itself with a redirect for every method, so
+/// a POST there would never reach this instance. The form renders for
 /// everyone; a signed-out visitor is told plainly that the note is
 /// written only once they sign in (the endpoint refuses a
 /// signed-out POST — see `submit_feedback`). A signed-in session's
@@ -1722,7 +1725,7 @@ fn feedback_form_html(book: &str, view: &ReaderView) -> String {
         format!("<input type=\"hidden\" name=\"phext_csrf\" value=\"{}\">\n", html_escape(&view.csrf))
     };
     out.push_str(&format!(
-        r##"<form class="feedback" action="/{book}/feedback" method="post">
+        r##"<form class="feedback" action="/{book}/feedback/submit" method="post">
 <label>Your fox name<br><input name="fox_name" maxlength="80" required></label>
 <label>Your note<br><textarea name="note" rows="6" required></textarea></label>
 {csrf}<p><button type="submit">Send feedback</button></p>
@@ -2120,7 +2123,12 @@ fn append_feedback_note(path: &std::path::Path, name: &str, note: &str) -> Resul
     Ok(coord)
 }
 
-/// POST /wiki/feedback — one note into the private feedback book.
+/// POST /wiki/feedback/submit — one note into the private feedback
+/// book. The legacy POST /wiki/feedback spelling is answered too for
+/// loopback/direct access, but the public-safe path is the contract:
+/// the public vhost's exact-match feedback door redirects every
+/// method at `/wiki/feedback`, while `/wiki/feedback/submit` rides
+/// the `/wiki/` prefix proxy to this instance.
 ///
 /// The write rides the private-book write policy (EE 1198), applied
 /// to this book by name rather than by which book is open: the
@@ -2179,7 +2187,8 @@ fn submit_feedback(
 
 /// The reader's friendly addresses: `/<book>/<slug>` pages, the
 /// All Pages index at `/<book>/all`, search at `/<book>/search`,
-/// and the feedback submit at POST `/<book>/feedback`. Only the
+/// and the feedback submit at POST `/<book>/feedback/submit` (the
+/// legacy POST `/<book>/feedback` spelling is answered too). Only the
 /// example wiki has a catalog, so only it answers here; anything
 /// else falls through to the routes that already exist. Slug pages
 /// serve signed-in readers too (the coordinate and `?c=` addresses
@@ -2196,16 +2205,25 @@ fn handle_reader_routes(
     gate: &Gate,
 ) -> bool {
     let route = path_route(path);
-    let mut segments = route.split('/').filter(|s| !s.is_empty());
-    let (Some(book), Some(tail), None) = (segments.next(), segments.next(), segments.next()) else {
+    let segments: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
+    // The feedback submit is three segments deep
+    // (`/<book>/feedback/submit`); it is answered before the
+    // two-segment page routes below. The legacy two-segment
+    // spelling (`POST /<book>/feedback`) is answered too, for
+    // loopback/direct access.
+    if segments.first().copied() == Some(EXAMPLE_WIKI_NAME)
+        && method == "POST"
+        && (segments.as_slice() == [EXAMPLE_WIKI_NAME, "feedback", "submit"]
+            || segments.as_slice() == [EXAMPLE_WIKI_NAME, "feedback"])
+    {
+        submit_feedback(stream, reader, headers, state, gate);
+        return true;
+    }
+    let (Some(book), Some(tail), None) = (segments.first().copied(), segments.get(1).copied(), segments.get(2).copied()) else {
         return false;
     };
     if book != EXAMPLE_WIKI_NAME {
         return false;
-    }
-    if method == "POST" && tail == "feedback" {
-        submit_feedback(stream, reader, headers, state, gate);
-        return true;
     }
     if method != "GET" && method != "HEAD" {
         return false;
@@ -2870,9 +2888,10 @@ fn handle_request(
     // the example wiki, whose shell reads its bytes from the public
     // `/api/wiki` catalog answered below.
     // The reader's friendly addresses (`/wiki/<slug>`, `/wiki/all`,
-    // `/wiki/search`, POST `/wiki/feedback`) answer here, before the
+    // `/wiki/search`, POST `/wiki/feedback/submit`) answer here, before the
     // phext-link route can claim the book's name: they are two
-    // segments deep, which `phext_link` never matches, and the 404
+    // segments deep (three for the feedback submit), which
+    // `phext_link` never matches, and the 404
     // guard below would otherwise take them.
     if handle_reader_routes(stream, &mut reader, &method, &path, &headers, state, gate) {
         return;
@@ -2923,7 +2942,14 @@ fn handle_request(
                 let coord = query_param(&path, "c")
                     .and_then(|c| parse_coordinate(c.trim()))
                     .unwrap_or_else(libphext::phext::default_coordinate);
-                let page = reader_page(&catalog, &link.name, coord, &ReaderView::default());
+                // `sent=1` is honoured on this coordinate address
+                // too, not only on the slug route: a
+                // `?c=<feedback coord>&sent=1` address names the
+                // Feedback page directly (that is the form the
+                // public feedback door's redirect lands on), and it
+                // must show the thank-you state when served.
+                let view = reader_view(gate, &headers, query_param(&path, "sent").as_deref() == Some("1"));
+                let page = reader_page(&catalog, &link.name, coord, &view);
                 match method.as_str() {
                     "GET" => send_response(stream, 200, HTML, page.as_bytes(), CacheClass::Shell, &headers, false),
                     "HEAD" => send_response(stream, 200, HTML, page.as_bytes(), CacheClass::Shell, &headers, true),
@@ -15393,18 +15419,24 @@ mod demo_tests {
         assert!(body.contains("name=\"note\""), "{body}");
         assert!(body.contains("Send feedback"), "{body}");
         assert!(body.contains("sign in</a> first"), "{body}");
+        // The form posts to the submit path under the reader's
+        // prefix route — never the exact /wiki/feedback address,
+        // which the public vhost's feedback door redirects for
+        // every method, so a POST there would never arrive.
+        assert!(body.contains("action=\"/wiki/feedback/submit\""), "{body}");
+        assert!(!body.contains("action=\"/wiki/feedback\""), "{body}");
 
         // A signed-out POST is refused and the book is untouched.
         let before = std::fs::read(&feedback_path).unwrap();
         let form = "fox_name=Speedy+Fox&note=Loved+the+gravity+dial";
-        let request = format!("POST /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
         let (status, _) = exchange(port, &request);
         assert_eq!(status, 401);
         assert_eq!(std::fs::read(&feedback_path).unwrap(), before);
 
         // A signed-in POST without the session's CSRF token is
         // refused too, and the book is still untouched.
-        let request = format!("POST /wiki/feedback HTTP/1.1\r\nHost: localhost\r\n{cookie}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\n{cookie}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
         let (status, _) = exchange(port, &request);
         assert_eq!(status, 403);
         assert_eq!(std::fs::read(&feedback_path).unwrap(), before);
@@ -15413,7 +15445,7 @@ mod demo_tests {
         // feedback book as a new scroll, name first, and the answer
         // is the thank-you landing.
         let form = format!("fox_name=Speedy+Fox&note=Loved+the+gravity+dial&phext_csrf={TEST_CSRF}");
-        let request = format!("POST /wiki/feedback HTTP/1.1\r\nHost: localhost\r\n{cookie}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\n{cookie}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
         let (status, body) = exchange(port, &request);
         assert_eq!(status, 302, "{body}");
         assert!(body.contains("/wiki/feedback?sent=1"), "{body}");
@@ -15427,6 +15459,21 @@ mod demo_tests {
         let (status, body) = exchange(port, &request);
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("Thank you!"), "{body}");
+
+        // The thank-you state also shows when the Feedback page is
+        // addressed by coordinate (`?c=` form — the form the public
+        // feedback door's redirect lands on), served signed-out.
+        let (status, body) = exchange(port, "GET /wiki/?c=1.1.1/1.1.3/1.1.1&sent=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<h1>Feedback</h1>"), "{body}");
+        assert!(body.contains("Thank you!"), "{body}");
+
+        // Without sent=1 the same coordinate address shows no
+        // thank-you state.
+        let (status, body) = exchange(port, "GET /wiki/?c=1.1.1/1.1.3/1.1.1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<h1>Feedback</h1>"), "{body}");
+        assert!(!body.contains("Thank you!"), "{body}");
     }
 
     #[test]
