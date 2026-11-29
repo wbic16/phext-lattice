@@ -1456,6 +1456,51 @@ fn serve_wiki(
 struct ReaderPage {
     coord: libphext::phext::Coordinate,
     title: String,
+    /// The page's friendly address under the book: `/wiki/<slug>`.
+    /// Empty for the front page, whose address is the book's root.
+    slug: String,
+}
+
+/// A page title as a URL slug: lowercased, apostrophes dropped
+/// ("What's New" → `whats-new`), every other run of non-alphanumeric
+/// characters collapsed to one hyphen, no hyphen at either end. A
+/// new page needs no code change — its slug is its title, read this
+/// way.
+fn slugify(title: &str) -> String {
+    let mut out = String::new();
+    for ch in title.chars() {
+        if ch == '\'' || ch == '\u{2019}' {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// A reader page's address: the front page is the book's root,
+/// every other page is `/<book>/<slug>`.
+fn reader_page_url(book: &str, page: &ReaderPage) -> String {
+    if page.slug.is_empty() {
+        format!("/{book}/")
+    } else {
+        format!("/{book}/{}", page.slug)
+    }
+}
+
+/// What the reader chrome may show for the session asking: the
+/// Edit link rides only on an editor's session, the feedback form
+/// carries the session's CSRF token, and `sent` marks the
+/// thank-you landing after a feedback submit.
+#[derive(Default)]
+struct ReaderView {
+    signed_in: bool,
+    can_edit: bool,
+    csrf: String,
+    sent: bool,
 }
 
 /// The wiki's text pages, in address order. A page is a scroll
@@ -1477,9 +1522,30 @@ fn reader_pages(catalog: &DemoCatalog) -> Vec<ReaderPage> {
         {
             let title = title.trim();
             if !title.is_empty() {
-                pages.push(ReaderPage { coord, title: title.to_string() });
+                pages.push(ReaderPage { coord, title: title.to_string(), slug: String::new() });
             }
         }
+    }
+    // Slugs: the front page keeps the book's root address. Every
+    // other page takes its title's slug; the reader's own route
+    // words (`all`, `search`) are reserved, and a collision earns a
+    // numeric suffix, so two pages never share one address.
+    let front = libphext::phext::default_coordinate();
+    let mut used: Vec<String> = vec!["all".to_string(), "search".to_string()];
+    for page in &mut pages {
+        if page.coord == front {
+            continue;
+        }
+        let base = slugify(&page.title);
+        let base = if base.is_empty() { "page".to_string() } else { base };
+        let mut slug = base.clone();
+        let mut n = 2;
+        while used.contains(&slug) {
+            slug = format!("{base}-{n}");
+            n += 1;
+        }
+        used.push(slug.clone());
+        page.slug = slug;
     }
     pages
 }
@@ -1506,7 +1572,7 @@ fn reader_hash_links(text: &str) -> Vec<libphext::phext::Coordinate> {
 
 /// The reader's page for one coordinate of the example wiki. An
 /// address that names no text page reads as the front page.
-fn reader_page(catalog: &DemoCatalog, book: &str, coord: libphext::phext::Coordinate) -> String {
+fn reader_page(catalog: &DemoCatalog, book: &str, coord: libphext::phext::Coordinate, view: &ReaderView) -> String {
     let pages = reader_pages(catalog);
     let front = libphext::phext::default_coordinate();
     let site_title = pages
@@ -1545,10 +1611,10 @@ fn reader_page(catalog: &DemoCatalog, book: &str, coord: libphext::phext::Coordi
             nav.push(page);
         }
     }
-    let nav_html = nav
+    let mut nav_html = nav
         .iter()
         .map(|p| {
-            let href = html_escape(&format!("/{book}/?c={}", p.coord));
+            let href = html_escape(&reader_page_url(book, p));
             let label = html_escape(&p.title);
             if p.coord == current {
                 format!("<a class=\"here\" href=\"{href}\">{label}</a>")
@@ -1558,7 +1624,25 @@ fn reader_page(catalog: &DemoCatalog, book: &str, coord: libphext::phext::Coordi
         })
         .collect::<Vec<_>>()
         .join(" · ");
-    let body = render_reader_markdown(&text, book, catalog.media_base);
+    nav_html.push_str(&format!(" · <a href=\"/{book}/all\">All Pages</a>"));
+    let body = render_reader_markdown(&text, book, catalog.media_base, &pages);
+    // The Edit link exists only for a signed-in editor of the book;
+    // anyone else never sees it — hidden, not greyed.
+    let edit_html = if view.can_edit {
+        format!("<p class=\"editlink\"><a href=\"/{book}/?edit=1#{current}\">Edit this page</a></p>\n")
+    } else {
+        String::new()
+    };
+    let feedback_html = if pages.iter().find(|p| p.coord == current).map(|p| p.slug.as_str()) == Some("feedback") {
+        feedback_form_html(book, view)
+    } else {
+        String::new()
+    };
+    let signin_html = if view.signed_in {
+        String::new()
+    } else {
+        format!("<a class=\"signin\" href=\"/{book}/?edit=1\">Sign in</a>")
+    };
     let doc_title = if title.is_empty() || title == site_title {
         html_escape(&site_title)
     } else {
@@ -1582,6 +1666,11 @@ header nav {{ flex: 1; }}
 header nav a {{ color: #38618c; }}
 header nav a.here {{ color: inherit; font-weight: bold; text-decoration: none; }}
 header .signin {{ color: #38618c; white-space: nowrap; }}
+header form.search {{ display: flex; gap: 0.3rem; align-items: baseline; }}
+main .editlink a {{ color: #38618c; }}
+main form.feedback label {{ display: block; margin: 0.8rem 0; }}
+main form.feedback input, main form.feedback textarea {{ width: 100%; font: inherit; }}
+main .thanks {{ border: 1px solid #ddd6c8; padding: 0.6rem 0.9rem; }}
 main {{ max-width: 44rem; margin: 0 auto; padding: 1.2rem; }}
 main img {{ max-width: 100%; height: auto; }}
 main pre {{ font-family: inherit; text-align: center; line-height: 1.3; }}
@@ -1597,14 +1686,50 @@ main pre {{ font-family: inherit; text-align: center; line-height: 1.3; }}
 <header>
 <a class="site" href="/{book}/">{site}</a>
 <nav>{nav_html}</nav>
-<a class="signin" href="/{book}/?edit=1">Sign in</a>
+<form class="search" action="/{book}/search" method="get"><input type="search" name="q" placeholder="Search the wiki" aria-label="Search the wiki"><button type="submit">Search</button></form>
+{signin_html}
 </header>
 <main>
-{body}</main>
+{edit_html}{body}{feedback_html}</main>
 </body>
 </html>
 "##
     )
+}
+
+/// The Feedback page's form, in place of the old "open the book
+/// and edit a scroll" instructions: a fox name, a note, and a Send
+/// button, posting to the page's own address. The form renders for
+/// everyone; a signed-out visitor is told plainly that the note is
+/// written only once they sign in (the endpoint refuses a
+/// signed-out POST — see `submit_feedback`). A signed-in session's
+/// CSRF token rides as a hidden field, exactly as the session
+/// machinery requires of every write. After a successful submit
+/// the page lands back here with the thank-you note showing.
+fn feedback_form_html(book: &str, view: &ReaderView) -> String {
+    let mut out = String::new();
+    if view.sent {
+        out.push_str("<p class=\"thanks\"><strong>Thank you!</strong> Your note is in the feedback book — we read every one.</p>\n");
+    }
+    if !view.signed_in {
+        out.push_str(&format!(
+            "<p>To send your note, <a href=\"/{book}/?edit=1\">sign in</a> first — any signed-in account can leave feedback. Reading never needs a sign-in; writing does, and a note is never written without one.</p>\n"
+        ));
+    }
+    let csrf = if view.csrf.is_empty() {
+        String::new()
+    } else {
+        format!("<input type=\"hidden\" name=\"phext_csrf\" value=\"{}\">\n", html_escape(&view.csrf))
+    };
+    out.push_str(&format!(
+        r##"<form class="feedback" action="/{book}/feedback" method="post">
+<label>Your fox name<br><input name="fox_name" maxlength="80" required></label>
+<label>Your note<br><textarea name="note" rows="6" required></textarea></label>
+{csrf}<p><button type="submit">Send feedback</button></p>
+</form>
+"##
+    ));
+    out
 }
 
 /// The book stores a few characters as `\uXXXX` escapes (its
@@ -1656,14 +1781,14 @@ fn utf8_len(first: u8) -> usize {
 /// whole vocabulary: headings, paragraphs, bullet and numbered
 /// lists, links, pictures, and indented blocks (the front page's
 /// heart drawing) kept as drawn.
-fn render_reader_markdown(text: &str, book: &str, media_base: &str) -> String {
+fn render_reader_markdown(text: &str, book: &str, media_base: &str, pages: &[ReaderPage]) -> String {
     let text = &reader_unescape(text);
     let mut out = String::new();
     let mut block: Vec<&str> = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
             if !block.is_empty() {
-                out.push_str(&render_reader_block(&block, book, media_base));
+                out.push_str(&render_reader_block(&block, book, media_base, pages));
                 block.clear();
             }
         } else {
@@ -1671,24 +1796,24 @@ fn render_reader_markdown(text: &str, book: &str, media_base: &str) -> String {
         }
     }
     if !block.is_empty() {
-        out.push_str(&render_reader_block(&block, book, media_base));
+        out.push_str(&render_reader_block(&block, book, media_base, pages));
     }
     out
 }
 
-fn render_reader_block(lines: &[&str], book: &str, media_base: &str) -> String {
+fn render_reader_block(lines: &[&str], book: &str, media_base: &str, pages: &[ReaderPage]) -> String {
     if lines.len() == 1 {
         let line = lines[0];
         for (prefix, tag) in [("### ", "h3"), ("## ", "h2"), ("# ", "h1")] {
             if let Some(h) = line.strip_prefix(prefix) {
-                return format!("<{tag}>{}</{tag}>\n", reader_inline(h, book, media_base));
+                return format!("<{tag}>{}</{tag}>\n", reader_inline(h, book, media_base, pages));
             }
         }
     }
     if lines.iter().all(|l| l.starts_with("- ")) {
         let mut out = String::from("<ul>\n");
         for l in lines {
-            out.push_str(&format!("<li>{}</li>\n", reader_inline(&l[2..], book, media_base)));
+            out.push_str(&format!("<li>{}</li>\n", reader_inline(&l[2..], book, media_base, pages)));
         }
         out.push_str("</ul>\n");
         return out;
@@ -1697,7 +1822,7 @@ fn render_reader_block(lines: &[&str], book: &str, media_base: &str) -> String {
         let mut out = String::from("<ol>\n");
         for l in lines {
             let item = reader_numbered(l).expect("checked by the all() above");
-            out.push_str(&format!("<li>{}</li>\n", reader_inline(item, book, media_base)));
+            out.push_str(&format!("<li>{}</li>\n", reader_inline(item, book, media_base, pages)));
         }
         out.push_str("</ol>\n");
         return out;
@@ -1713,7 +1838,7 @@ fn render_reader_block(lines: &[&str], book: &str, media_base: &str) -> String {
     }
     let joined = lines
         .iter()
-        .map(|l| reader_inline(l, book, media_base))
+        .map(|l| reader_inline(l, book, media_base, pages))
         .collect::<Vec<_>>()
         .join("<br>\n");
     format!("<p>{joined}</p>\n")
@@ -1770,8 +1895,16 @@ fn parse_reader_link(s: &str) -> Option<(String, String, usize)> {
 /// a `/api/media/` picture is served from the wiki catalog's media
 /// route, so it shows whichever book the editor has open; anything
 /// else (the feedback door among it) keeps its address.
-fn reader_url(target: &str, book: &str, media_base: &str) -> String {
+fn reader_url(target: &str, book: &str, media_base: &str, pages: &[ReaderPage]) -> String {
     if let Some(coord) = target.strip_prefix('#') {
+        // A link to a page of the book speaks in slugs now; a
+        // coordinate that names no page keeps the coordinate form,
+        // which still resolves.
+        if let Some(parsed) = parse_coordinate(coord.trim()) {
+            if let Some(page) = pages.iter().find(|p| p.coord == parsed) {
+                return reader_page_url(book, page);
+            }
+        }
         format!("/{book}/?c={coord}")
     } else if let Some(rest) = target.strip_prefix("/api/media/") {
         format!("{media_base}/{rest}")
@@ -1782,7 +1915,7 @@ fn reader_url(target: &str, book: &str, media_base: &str) -> String {
 
 /// Render one line's inline markdown: links and pictures become
 /// HTML; everything else is escaped text.
-fn reader_inline(line: &str, book: &str, media_base: &str) -> String {
+fn reader_inline(line: &str, book: &str, media_base: &str, pages: &[ReaderPage]) -> String {
     let esc = html_escape(line);
     let mut out = String::with_capacity(esc.len());
     let mut rest = esc.as_str();
@@ -1802,7 +1935,7 @@ fn reader_inline(line: &str, book: &str, media_base: &str) -> String {
         let after_open = if is_img { &rest[at + 2..] } else { &rest[at + 1..] };
         match parse_reader_link(after_open) {
             Some((label, target, consumed)) => {
-                let url = reader_url(&target, book, media_base);
+                let url = reader_url(&target, book, media_base, pages);
                 if is_img {
                     out.push_str(&format!("<img src=\"{url}\" alt=\"{label}\">"));
                 } else {
@@ -1817,6 +1950,293 @@ fn reader_inline(line: &str, book: &str, media_base: &str) -> String {
         }
     }
     out
+}
+
+/// The chrome shared by the reader's generated pages (All Pages,
+/// Search): the same look as a reader page, the site home link, the
+/// search box, and the sign-in link for a signed-out visitor.
+fn reader_generated_page(book: &str, site_title: &str, doc_title: &str, view: &ReaderView, main_html: &str) -> String {
+    let site = html_escape(site_title);
+    let signin_html = if view.signed_in {
+        String::new()
+    } else {
+        format!("<a class=\"signin\" href=\"/{book}/?edit=1\">Sign in</a>")
+    };
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{doc_title}</title>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+body {{ margin: 0; font-family: Georgia, 'Times New Roman', serif; line-height: 1.6; color: #1c2733; background: #fdfcf9; }}
+header {{ display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; align-items: baseline; padding: 0.9rem 1.2rem; border-bottom: 1px solid #ddd6c8; }}
+header .site {{ font-weight: bold; font-size: 1.25rem; color: inherit; text-decoration: none; }}
+header nav {{ flex: 1; }}
+header nav a {{ color: #38618c; }}
+header .signin {{ color: #38618c; white-space: nowrap; }}
+header form.search {{ display: flex; gap: 0.3rem; align-items: baseline; }}
+main {{ max-width: 44rem; margin: 0 auto; padding: 1.2rem; }}
+main a {{ color: #38618c; }}
+@media (prefers-color-scheme: dark) {{
+  body {{ color: #e8e4da; background: #14181d; }}
+  header {{ border-bottom-color: #333a42; }}
+  header nav a, header .signin, main a {{ color: #8fb8dd; }}
+}}
+</style>
+</head>
+<body>
+<header>
+<a class="site" href="/{book}/">{site}</a>
+<nav><a href="/{book}/all">All Pages</a></nav>
+<form class="search" action="/{book}/search" method="get"><input type="search" name="q" placeholder="Search the wiki" aria-label="Search the wiki"><button type="submit">Search</button></form>
+{signin_html}
+</header>
+<main>
+{main_html}</main>
+</body>
+</html>
+"##
+    )
+}
+
+fn reader_site_title(pages: &[ReaderPage]) -> String {
+    let front = libphext::phext::default_coordinate();
+    pages
+        .iter()
+        .find(|p| p.coord == front)
+        .map(|p| p.title.clone())
+        .unwrap_or_else(|| "Wiki".to_string())
+}
+
+/// The All Pages index: every page of the book, by title, at its
+/// slug address. Generated from `reader_pages` on each request, so
+/// a page added to the book lists itself with no code change.
+fn reader_index_page(catalog: &DemoCatalog, book: &str, view: &ReaderView) -> String {
+    let pages = reader_pages(catalog);
+    let site_title = reader_site_title(&pages);
+    let mut items = String::new();
+    for page in &pages {
+        let href = html_escape(&reader_page_url(book, page));
+        let label = html_escape(&page.title);
+        items.push_str(&format!("<li><a href=\"{href}\">{label}</a></li>\n"));
+    }
+    let main_html = format!("<h1>All Pages</h1>\n<ul>\n{items}</ul>\n");
+    let doc_title = format!("All Pages · {}", html_escape(&site_title));
+    reader_generated_page(book, &site_title, &doc_title, view, &main_html)
+}
+
+/// The reader's search: every page whose text carries the query
+/// (case-insensitive), by title, with the first matching line as
+/// the snippet, linked by slug.
+fn reader_search_page(catalog: &DemoCatalog, book: &str, query: &str, view: &ReaderView) -> String {
+    let pages = reader_pages(catalog);
+    let site_title = reader_site_title(&pages);
+    let query = query.trim();
+    let mut main_html = format!("<h1>Search</h1>\n");
+    if query.is_empty() {
+        main_html.push_str("<p>Type a word or two in the search box to search every page of this wiki.</p>\n");
+    } else {
+        let needle = query.to_lowercase();
+        let mut hits = String::new();
+        for page in &pages {
+            let text = reader_unescape(&catalog.lattice.read_scroll(&page.coord).unwrap_or_default());
+            if !text.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let snippet = text
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && line.to_lowercase().contains(&needle))
+                .unwrap_or("");
+            let snippet: String = snippet.chars().take(160).collect();
+            let href = html_escape(&reader_page_url(book, page));
+            let label = html_escape(&page.title);
+            hits.push_str(&format!(
+                "<li><a href=\"{href}\">{label}</a><br>{}</li>\n",
+                html_escape(&snippet)
+            ));
+        }
+        if hits.is_empty() {
+            main_html.push_str(&format!("<p>No page mentions <strong>{}</strong>.</p>\n", html_escape(query)));
+        } else {
+            main_html.push_str(&format!("<ul>\n{hits}</ul>\n"));
+        }
+    }
+    let doc_title = format!("Search · {}", html_escape(&site_title));
+    reader_generated_page(book, &site_title, &doc_title, view, &main_html)
+}
+
+/// The reader view for the session asking, if any.
+fn reader_view(gate: &Gate, headers: &HashMap<String, String>, sent: bool) -> ReaderView {
+    match gate.session(headers) {
+        Some(session) => ReaderView {
+            signed_in: true,
+            can_edit: gate.is_editor(&session),
+            csrf: session.csrf.clone(),
+            sent,
+        },
+        None => ReaderView { sent, ..ReaderView::default() },
+    }
+}
+
+/// An `application/x-www-form-urlencoded` body as name/value pairs
+/// (`+` is a space, `%XX` decodes) — the feedback form's encoding.
+fn parse_form_body(body: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in body.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(
+            percent_decode(&key.replace('+', " ")),
+            percent_decode(&value.replace('+', " ")),
+        );
+    }
+    out
+}
+
+/// Append one feedback note as a new scroll of the feedback book:
+/// the first free scroll address from the book's start, holding
+/// the fox name, a blank line, and the note. The book file is
+/// opened, written, and saved through the same MappedLattice the
+/// editor saves with.
+fn append_feedback_note(path: &std::path::Path, name: &str, note: &str) -> Result<libphext::phext::Coordinate, String> {
+    let mut lattice = MappedLattice::open(path).map_err(|e| format!("cannot open the feedback book: {e}"))?;
+    let mut coord = libphext::phext::default_coordinate();
+    let mut guard = 0usize;
+    while lattice.read_scroll(&coord).map(|s| !s.is_empty()).unwrap_or(false) {
+        coord.x.scroll += 1;
+        guard += 1;
+        if guard > 100_000 {
+            return Err("the feedback book has no free scroll".to_string());
+        }
+    }
+    if !lattice.write_scroll(coord, format!("{name}\n\n{note}\n")) {
+        return Err("the feedback book refused the note".to_string());
+    }
+    lattice.save().map_err(|e| format!("cannot save the feedback book: {e}"))?;
+    Ok(coord)
+}
+
+/// POST /wiki/feedback — one note into the private feedback book.
+///
+/// The write rides the private-book write policy (EE 1198), applied
+/// to this book by name rather than by which book is open: the
+/// book must be operator-listed private, the caller must hold any
+/// valid session (an editor's place is NOT required — that is the
+/// policy's whole point), and the session's CSRF token must match,
+/// exactly as `Gate::admit` requires of an editor's write. A
+/// signed-out POST is refused before anything is read or written.
+fn submit_feedback(
+    stream: &mut std::net::TcpStream,
+    reader: &mut BufReader<std::net::TcpStream>,
+    headers: &HashMap<String, String>,
+    state: &Arc<Mutex<AppState>>,
+    gate: &Gate,
+) {
+    let Some(session) = gate.session(headers) else {
+        send_response(stream, 401, "text/plain; charset=utf-8", b"sign in to leave feedback: reading never needs a sign-in, writing does", CacheClass::NoStore, headers, false);
+        return;
+    };
+    let (private, target) = {
+        let st = state.lock().unwrap();
+        (st.is_private_name("feedback"), st.hosted_phext("feedback"))
+    };
+    if !private {
+        send_response(stream, 403, "text/plain; charset=utf-8", b"the feedback book is not under the private-book write policy on this server", CacheClass::NoStore, headers, false);
+        return;
+    }
+    let Some(target) = target else {
+        send_response(stream, 404, "text/plain; charset=utf-8", b"no feedback book is hosted here", CacheClass::NoStore, headers, false);
+        return;
+    };
+    let body = read_body(reader, headers);
+    let form = parse_form_body(&body);
+    if !gate.is_local() {
+        let token = form
+            .get("phext_csrf")
+            .map(String::as_str)
+            .or_else(|| headers.get("x-csrf-token").map(String::as_str))
+            .unwrap_or("");
+        if !gate.oauth().csrf_matches(&session, token) {
+            send_response(stream, 403, "text/plain; charset=utf-8", b"that request did not match this sign-in", CacheClass::NoStore, headers, false);
+            return;
+        }
+    }
+    let name = form.get("fox_name").map(|s| s.trim().to_string()).unwrap_or_default();
+    let note = form.get("note").map(|s| s.trim().to_string()).unwrap_or_default();
+    if name.is_empty() || name.chars().count() > 80 || name.contains('\n') || note.is_empty() || note.chars().count() > 4000 {
+        send_response(stream, 400, "text/plain; charset=utf-8", b"a feedback note needs a fox name (one line, up to 80 characters) and a note (up to 4000 characters)", CacheClass::NoStore, headers, false);
+        return;
+    }
+    match append_feedback_note(&target, &name, &note) {
+        Ok(_) => send_redirect(stream, "/wiki/feedback?sent=1", headers),
+        Err(e) => send_response(stream, 500, "text/plain; charset=utf-8", e.as_bytes(), CacheClass::NoStore, headers, false),
+    }
+}
+
+/// The reader's friendly addresses: `/<book>/<slug>` pages, the
+/// All Pages index at `/<book>/all`, search at `/<book>/search`,
+/// and the feedback submit at POST `/<book>/feedback`. Only the
+/// example wiki has a catalog, so only it answers here; anything
+/// else falls through to the routes that already exist. Slug pages
+/// serve signed-in readers too (the coordinate and `?c=` addresses
+/// keep the editor-shell behaviour they always had) — that is how
+/// an editor meets the Edit link and a signed-in player meets the
+/// feedback form.
+fn handle_reader_routes(
+    stream: &mut std::net::TcpStream,
+    reader: &mut BufReader<std::net::TcpStream>,
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    state: &Arc<Mutex<AppState>>,
+    gate: &Gate,
+) -> bool {
+    let route = path_route(path);
+    let mut segments = route.split('/').filter(|s| !s.is_empty());
+    let (Some(book), Some(tail), None) = (segments.next(), segments.next(), segments.next()) else {
+        return false;
+    };
+    if book != EXAMPLE_WIKI_NAME {
+        return false;
+    }
+    if method == "POST" && tail == "feedback" {
+        submit_feedback(stream, reader, headers, state, gate);
+        return true;
+    }
+    if method != "GET" && method != "HEAD" {
+        return false;
+    }
+    let catalog = {
+        let st = state.lock().unwrap();
+        st.example_wiki.clone()
+    };
+    let Some(catalog) = catalog else {
+        return false;
+    };
+    let view = reader_view(gate, headers, query_param(path, "sent").as_deref() == Some("1"));
+    let page_html = if tail == "all" {
+        Some(reader_index_page(&catalog, book, &view))
+    } else if tail == "search" {
+        let query = query_param(path, "q").unwrap_or_default();
+        Some(reader_search_page(&catalog, book, &query, &view))
+    } else {
+        let pages = reader_pages(&catalog);
+        pages
+            .iter()
+            .find(|p| p.slug == tail)
+            .map(|p| reader_page(&catalog, book, p.coord, &view))
+    };
+    match page_html {
+        Some(html) => {
+            send_response(stream, 200, HTML, html.as_bytes(), CacheClass::Shell, headers, method == "HEAD");
+            true
+        }
+        None => false,
+    }
 }
 
 fn serve_catalog(
@@ -2449,6 +2869,14 @@ fn handle_request(
     // visitors therefore get the sign-in shell, not the phext — except
     // the example wiki, whose shell reads its bytes from the public
     // `/api/wiki` catalog answered below.
+    // The reader's friendly addresses (`/wiki/<slug>`, `/wiki/all`,
+    // `/wiki/search`, POST `/wiki/feedback`) answer here, before the
+    // phext-link route can claim the book's name: they are two
+    // segments deep, which `phext_link` never matches, and the 404
+    // guard below would otherwise take them.
+    if handle_reader_routes(stream, &mut reader, &method, &path, &headers, state, gate) {
+        return;
+    }
     if let Some(link) = phext_link(&path) {
         let (hosted, private) = {
             let st = state.lock().unwrap();
@@ -2495,7 +2923,7 @@ fn handle_request(
                 let coord = query_param(&path, "c")
                     .and_then(|c| parse_coordinate(c.trim()))
                     .unwrap_or_else(libphext::phext::default_coordinate);
-                let page = reader_page(&catalog, &link.name, coord);
+                let page = reader_page(&catalog, &link.name, coord, &ReaderView::default());
                 match method.as_str() {
                     "GET" => send_response(stream, 200, HTML, page.as_bytes(), CacheClass::Shell, &headers, false),
                     "HEAD" => send_response(stream, 200, HTML, page.as_bytes(), CacheClass::Shell, &headers, true),
@@ -14434,7 +14862,7 @@ mod a11y {
 #[cfg(test)]
 mod demo_tests {
     use super::*;
-    use phext_lattice::oauth::{Editors, Oauth};
+    use phext_lattice::oauth::{Editors, Oauth, TEST_CSRF};
     use std::io::{Read, Write};
     use std::time::Duration;
 
@@ -14741,6 +15169,7 @@ mod demo_tests {
             "# Title\n\nWords with a <tag> & an amp.\n\n## Pages\n\n- [Next](#1.1.1/1.1.2/1.1.1) — go\n- Plain item\n\n1. First step\n2. Second step\n\n line one\n line two\n",
             "wiki",
             "/api/wiki/media",
+            &[],
         );
         assert!(html.contains("<h1>Title</h1>"), "{html}");
         assert!(html.contains("Words with a &lt;tag&gt; &amp; an amp."), "{html}");
@@ -14753,7 +15182,7 @@ mod demo_tests {
 
         // The book stores its em dashes as \u2014 escapes; the
         // reader shows the dash, never the escape.
-        let html = render_reader_markdown("One key \\u2014 both doors.\n", "wiki", "/api/wiki/media");
+        let html = render_reader_markdown("One key \\u2014 both doors.\n", "wiki", "/api/wiki/media", &[]);
         assert!(html.contains("One key — both doors."), "{html}");
         assert!(!html.contains("\\u2014"), "{html}");
     }
@@ -14805,7 +15234,7 @@ mod demo_tests {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("<h1>Test Wiki</h1>"), "{body}");
         assert!(body.contains("Welcome, traveler."), "{body}");
-        assert!(body.contains("href=\"/wiki/?c=1.1.1/1.1.2/1.1.1\""), "{body}");
+        assert!(body.contains("href=\"/wiki/second-page\""), "{body}");
         assert!(body.contains("src=\"/api/wiki/media/9.9.9/9.9.9/1.1.1\""), "{body}");
         assert!(body.contains(">Sign in</a>"), "{body}");
         assert!(!body.contains("Sentron"), "{body}");
@@ -14827,6 +15256,194 @@ mod demo_tests {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("startWiki"), "signed-in shell is the editor: {body}");
         assert!(!body.contains("Welcome, traveler."), "{body}");
+    }
+
+    #[test]
+    fn reader_slugs_come_from_titles() {
+        for (title, slug) in [
+            // The book's pages today (EE 1536).
+            ("Nova Fox Wiki", "nova-fox-wiki"),
+            ("What's New", "whats-new"),
+            ("Feedback", "feedback"),
+            ("Bring Your Agent", "bring-your-agent"),
+            ("ChatGPT", "chatgpt"),
+            ("Grok", "grok"),
+            ("Claude", "claude"),
+            ("Gemini", "gemini"),
+            ("Muse", "muse"),
+            ("Local AI", "local-ai"),
+            ("Novakor", "novakor"),
+            ("Raiding", "raiding"),
+            // Pages being added to the book concurrently: they slug
+            // correctly from their titles with no code change.
+            ("How to Play", "how-to-play"),
+            ("The Realms", "the-realms"),
+            ("The Heart Quest", "the-heart-quest"),
+            ("Joy and the Homecoming", "joy-and-the-homecoming"),
+            ("Tunes and Doors", "tunes-and-doors"),
+            ("Death Is Not the End", "death-is-not-the-end"),
+        ] {
+            assert_eq!(slugify(title), slug, "{title}");
+        }
+    }
+
+    /// A hosted wiki (front page, What's New, Feedback) plus a
+    /// private feedback book, served with the given editor list.
+    fn serve_reader_fixture(editors: &str) -> (u16, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.phext"), b"hello-real-file-marker").unwrap();
+        let mut fixture = MappedLattice::from_bytes(b"placeholder");
+        let _ = fixture.write_scroll(
+            parse_coordinate("1.1.1/1.1.1/1.1.1").unwrap(),
+            "# Test Wiki\n\nWelcome, traveler.\n\n## Pages in this wiki\n\n- [What's New](#1.1.1/1.1.2/1.1.1)\n- [Feedback](#1.1.1/1.1.3/1.1.1)\n".to_string(),
+        );
+        let _ = fixture.write_scroll(
+            parse_coordinate("1.1.1/1.1.2/1.1.1").unwrap(),
+            "# What's New\n\nFresh words about gravity.\n".to_string(),
+        );
+        let _ = fixture.write_scroll(
+            parse_coordinate("1.1.1/1.1.3/1.1.1").unwrap(),
+            "# Feedback\n\nLeave feedback and playtesting notes here, in your own words.\n".to_string(),
+        );
+        std::fs::write(dir.path().join("wiki.phext"), fixture.to_phext_bytes()).unwrap();
+        let mut fb = MappedLattice::from_bytes(b"placeholder");
+        let _ = fb.write_scroll(
+            parse_coordinate("1.1.1/1.1.1/1.1.1").unwrap(),
+            "the feedback book\n".to_string(),
+        );
+        std::fs::write(dir.path().join("feedback.phext"), fb.to_phext_bytes()).unwrap();
+
+        let phext = dir.path().join("real.phext");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let lattice = MappedLattice::open(&phext).unwrap();
+        let mut app = AppState::new(lattice, phext.to_string_lossy().to_string());
+        app.phext_dir = Some(dir.path().to_string_lossy().to_string());
+        let hosted = app.hosted_phext(EXAMPLE_WIKI_NAME).expect("wiki is hosted");
+        let bytes = std::fs::read(&hosted).unwrap();
+        app.example_wiki = Some(Arc::new(DemoCatalog::load_example_wiki(bytes)));
+        app.private_books = vec!["feedback.phext".to_string()];
+        let state = Arc::new(Mutex::new(app));
+        let gate = Arc::new(Gate::new(Oauth::test_ready(), Editors::parse(editors)));
+        let demo = Arc::new(DemoCatalog::load());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().take(24).flatten() {
+                handle_request(&mut stream, &state, &gate, &demo);
+            }
+        });
+        (port, dir)
+    }
+
+    #[test]
+    fn reader_slug_pages_index_search_and_feedback_form() {
+        // google:sub-1 is the editor; the test session (github:100)
+        // is signed in but NOT an editor — the feedback policy's
+        // exact shape.
+        let (port, dir) = serve_reader_fixture("google:sub-1");
+        let feedback_path = dir.path().join("feedback.phext");
+        let cookie = format!("Cookie: phext_session={}\r\n", Oauth::test_session_cookie());
+
+        // A slug address serves the page.
+        let (status, body) = exchange(port, "GET /wiki/whats-new HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Fresh words about gravity."), "{body}");
+        // A signed-in non-editor sees no Edit link on it.
+        let request = format!("GET /wiki/whats-new HTTP/1.1\r\nHost: localhost\r\n{cookie}Connection: close\r\n\r\n");
+        let (status, body) = exchange(port, &request);
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("Edit this page"), "{body}");
+
+        // The coordinate address keeps working, dual-served.
+        let (status, body) = exchange(port, "GET /wiki/?c=1.1.1/1.1.2/1.1.1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Fresh words about gravity."), "{body}");
+
+        // The front page's nav and in-page links speak in slugs,
+        // and the chrome carries All Pages and the search box.
+        let (status, body) = exchange(port, "GET /wiki/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("href=\"/wiki/whats-new\""), "{body}");
+        assert!(body.contains("href=\"/wiki/feedback\""), "{body}");
+        assert!(body.contains("href=\"/wiki/all\""), "{body}");
+        assert!(body.contains("action=\"/wiki/search\""), "{body}");
+
+        // All Pages lists every page by title at its slug address.
+        let (status, body) = exchange(port, "GET /wiki/all HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<h1>All Pages</h1>"), "{body}");
+        assert!(body.contains("href=\"/wiki/whats-new\""), "{body}");
+        assert!(body.contains("What&#39;s New"), "{body}");
+        assert!(body.contains("href=\"/wiki/feedback\""), "{body}");
+
+        // Search finds pages by their text, with a snippet.
+        let (status, body) = exchange(port, "GET /wiki/search?q=gravity HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("href=\"/wiki/whats-new\""), "{body}");
+        assert!(body.contains("Fresh words about gravity."), "{body}");
+        let (status, body) = exchange(port, "GET /wiki/search?q=zzz-no-such-word HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("No page mentions"), "{body}");
+
+        // The Feedback page carries the form, and says plainly that
+        // a signed-out note is not written.
+        let (status, body) = exchange(port, "GET /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("class=\"feedback\""), "{body}");
+        assert!(body.contains("name=\"fox_name\""), "{body}");
+        assert!(body.contains("name=\"note\""), "{body}");
+        assert!(body.contains("Send feedback"), "{body}");
+        assert!(body.contains("sign in</a> first"), "{body}");
+
+        // A signed-out POST is refused and the book is untouched.
+        let before = std::fs::read(&feedback_path).unwrap();
+        let form = "fox_name=Speedy+Fox&note=Loved+the+gravity+dial";
+        let request = format!("POST /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let (status, _) = exchange(port, &request);
+        assert_eq!(status, 401);
+        assert_eq!(std::fs::read(&feedback_path).unwrap(), before);
+
+        // A signed-in POST without the session's CSRF token is
+        // refused too, and the book is still untouched.
+        let request = format!("POST /wiki/feedback HTTP/1.1\r\nHost: localhost\r\n{cookie}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let (status, _) = exchange(port, &request);
+        assert_eq!(status, 403);
+        assert_eq!(std::fs::read(&feedback_path).unwrap(), before);
+
+        // Signed in with the CSRF token: the note lands in the
+        // feedback book as a new scroll, name first, and the answer
+        // is the thank-you landing.
+        let form = format!("fox_name=Speedy+Fox&note=Loved+the+gravity+dial&phext_csrf={TEST_CSRF}");
+        let request = format!("POST /wiki/feedback HTTP/1.1\r\nHost: localhost\r\n{cookie}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let (status, body) = exchange(port, &request);
+        assert_eq!(status, 302, "{body}");
+        assert!(body.contains("/wiki/feedback?sent=1"), "{body}");
+        let book = String::from_utf8_lossy(&std::fs::read(&feedback_path).unwrap()).into_owned();
+        assert!(book.contains("Speedy Fox"), "{book}");
+        assert!(book.contains("Loved the gravity dial"), "{book}");
+        assert!(book.contains("the feedback book"), "the earlier scroll survives: {book}");
+
+        // The thank-you state shows on the landing page.
+        let request = format!("GET /wiki/feedback?sent=1 HTTP/1.1\r\nHost: localhost\r\n{cookie}Connection: close\r\n\r\n");
+        let (status, body) = exchange(port, &request);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Thank you!"), "{body}");
+    }
+
+    #[test]
+    fn reader_edit_link_only_for_a_signed_in_editor() {
+        // Here the test session (github:100) IS on the editor list.
+        let (port, _dir) = serve_reader_fixture("github:100");
+        let cookie = format!("Cookie: phext_session={}\r\n", Oauth::test_session_cookie());
+        let request = format!("GET /wiki/whats-new HTTP/1.1\r\nHost: localhost\r\n{cookie}Connection: close\r\n\r\n");
+        let (status, body) = exchange(port, &request);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Edit this page"), "{body}");
+        assert!(body.contains("href=\"/wiki/?edit=1#1.1.1/1.1.2/1.1.1\""), "{body}");
+
+        // Signed out: no Edit link anywhere on the page.
+        let (status, body) = exchange(port, "GET /wiki/whats-new HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("Edit this page"), "{body}");
     }
 
     #[test]
