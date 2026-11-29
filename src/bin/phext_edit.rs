@@ -1495,6 +1495,22 @@ fn reader_page_url(book: &str, page: &ReaderPage) -> String {
     }
 }
 
+/// The fragment router's target for a page: its slug address —
+/// except the Feedback page, whose slug address the public
+/// vhost's exact-match game door answers itself, for every
+/// method, with a redirect back to the shell. Routing a
+/// `#coordinate` fragment there bounces shell → door → shell
+/// forever in a real browser, so the router sends the Feedback
+/// page to its coordinate address instead, which this instance
+/// serves directly (the dual-serve contract).
+fn reader_fragment_url(book: &str, page: &ReaderPage) -> String {
+    if page.slug == "feedback" {
+        format!("/{book}/?c={}", page.coord)
+    } else {
+        reader_page_url(book, page)
+    }
+}
+
 /// The fragment router's map: every reader page's coordinate to
 /// its slug address, as a JSON object. Built from `reader_pages`
 /// on each request — there is no second, hand-maintained table —
@@ -1506,7 +1522,7 @@ fn reader_fragment_map(book: &str, pages: &[ReaderPage]) -> String {
             out.push(',');
         }
         let coord = serde_json::to_string(&page.coord.to_string()).unwrap_or_else(|_| "\"\"".to_string());
-        let url = serde_json::to_string(&reader_page_url(book, page)).unwrap_or_else(|_| "\"\"".to_string());
+        let url = serde_json::to_string(&reader_fragment_url(book, page)).unwrap_or_else(|_| "\"\"".to_string());
         out.push_str(&coord);
         out.push(':');
         out.push_str(&url);
@@ -1531,7 +1547,7 @@ fn reader_fragment_router(book: &str, pages: &[ReaderPage], current: Option<libp
     let map = reader_fragment_map(book, pages);
     let current = current.map(|c| c.to_string()).unwrap_or_default();
     let current_json = serde_json::to_string(&current).unwrap_or_else(|_| "\"\"".to_string());
-    format!(r##"<script>(function(){{var m={map};var h=location.hash?location.hash.slice(1):"";if(!h)return;var t=m[h];if(!t)return;if(h==={current_json})return;location.replace(t+location.search);}})();</script>
+    format!(r##"<script>(function(){{var m={map};var h=location.hash?location.hash.slice(1):"";if(!h)return;var t=m[h];if(!t)return;if(h==={current_json})return;location.replace(t+(location.search?((t.indexOf("?")<0?"?":"&")+location.search.slice(1)):""));}})();</script>
 "##)
 }
 
@@ -15778,19 +15794,19 @@ mod demo_tests {
         // including the game's feedback door target.
         assert!(html.contains("<script>(function()"), "{html}");
         assert!(html.contains("location.hash"), "{html}");
-        assert!(html.contains("location.replace(t+location.search)"), "{html}");
+        assert!(html.contains("location.replace(t+(location.search?((t.indexOf(\"?\")<0?\"?\":\"&\")+location.search.slice(1)):\"\"))"), "{html}");
         assert!(html.contains("if(h===\"1.1.1/1.1.1/1.1.1\")return"), "front page loop guard: {html}");
-        assert!(html.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/feedback\""), "{html}");
+        assert!(html.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/?c=1.1.1/1.1.3/1.1.1\""), "{html}");
         assert!(html.contains("\"1.1.1/1.1.1/1.1.1\":\"/wiki/\""), "{html}");
 
         // (b) The emitted map is exactly reader_pages() rendered as
-        // coord -> slug URL: no hand-maintained duplicate table.
+        // coord -> router URL: no hand-maintained duplicate table.
         let start = html.find("var m=").expect("router map present") + "var m=".len();
         let end = html[start..].find(";var h=").expect("router map ends") + start;
         let emitted: serde_json::Value = serde_json::from_str(&html[start..end]).unwrap();
         let mut expected = serde_json::Map::new();
         for page in &pages {
-            expected.insert(page.coord.to_string(), serde_json::Value::String(reader_page_url("wiki", page)));
+            expected.insert(page.coord.to_string(), serde_json::Value::String(reader_fragment_url("wiki", page)));
         }
         assert_eq!(emitted, serde_json::Value::Object(expected));
         assert_eq!(reader_fragment_map("wiki", &pages), html[start..end]);
@@ -15801,20 +15817,20 @@ mod demo_tests {
         let feedback = parse_coordinate("1.1.1/1.1.3/1.1.1").unwrap();
         let html = reader_page(&catalog, "wiki", feedback, &view);
         assert!(html.contains("if(h===\"1.1.1/1.1.3/1.1.1\")return"), "{html}");
-        assert!(html.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/feedback\""), "{html}");
+        assert!(html.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/?c=1.1.1/1.1.3/1.1.1\""), "{html}");
 
         // The generated pages (All Pages) carry the router too,
         // with no current page, so any page fragment routes.
         let html = reader_index_page(&catalog, "wiki", &view);
-        assert!(html.contains("location.replace(t+location.search)"), "{html}");
-        assert!(html.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/feedback\""), "{html}");
+        assert!(html.contains("location.replace(t+(location.search?((t.indexOf(\"?\")<0?\"?\":\"&\")+location.search.slice(1)):\"\"))"), "{html}");
+        assert!(html.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/?c=1.1.1/1.1.3/1.1.1\""), "{html}");
 
         // And over HTTP: the front page as actually served.
         let (port, _dir) = serve_reader_fixture("google:sub-1");
         let (status, body) = exchange(port, "GET /wiki/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         assert_eq!(status, 200, "{body}");
-        assert!(body.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/feedback\""), "{body}");
-        assert!(body.contains("location.replace(t+location.search)"), "{body}");
+        assert!(body.contains("\"1.1.1/1.1.3/1.1.1\":\"/wiki/?c=1.1.1/1.1.3/1.1.1\""), "{body}");
+        assert!(body.contains("location.replace(t+(location.search?((t.indexOf(\"?\")<0?\"?\":\"&\")+location.search.slice(1)):\"\"))"), "{body}");
     }
 
     #[test]
