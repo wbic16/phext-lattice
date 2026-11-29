@@ -293,6 +293,10 @@ struct AppState {
     /// Serialized /api/heatmap responses, keyed by file path + query —
     /// see `heat_map_json`. Bounded; cleared when full.
     heat_cache: std::collections::HashMap<String, (u64, std::time::SystemTime, String)>,
+    /// Rate limiter for unsigned (pending) feedback submissions —
+    /// see `PendingFeedbackLimiter`. In-memory only: a restart
+    /// resets it, which is fine for a holding pen.
+    feedback_pending: PendingFeedbackLimiter,
 }
 
 impl AppState {
@@ -312,7 +316,7 @@ impl AppState {
             .map(|dir| dir.join("mcp-oauth.json"))
             .unwrap_or_else(|| PathBuf::from("mcp-oauth.json"));
         let mcp_oauth = Arc::new(McpOAuthStore::new(mcp_oauth_path));
-        AppState { lattice, nav, overview, default_file: file_path.clone(), file_path, dirty: false, phext_dir: None, example_wiki: None, private_books: Vec::new(), home_file: None, home_coord: None, mcp_oauth, mcp_lattice_cache: Vec::new(), heat_cache: std::collections::HashMap::new() }
+        AppState { lattice, nav, overview, default_file: file_path.clone(), file_path, dirty: false, phext_dir: None, example_wiki: None, private_books: Vec::new(), home_file: None, home_coord: None, mcp_oauth, mcp_lattice_cache: Vec::new(), heat_cache: std::collections::HashMap::new(), feedback_pending: PendingFeedbackLimiter::new() }
     }
 
     fn rebuild_overview(&mut self) {
@@ -1533,14 +1537,17 @@ fn reader_fragment_router(book: &str, pages: &[ReaderPage], current: Option<libp
 
 /// What the reader chrome may show for the session asking: the
 /// Edit link rides only on an editor's session, the feedback form
-/// carries the session's CSRF token, and `sent` marks the
-/// thank-you landing after a feedback submit.
+/// carries the session's CSRF token, `sent` marks the
+/// thank-you landing after a feedback submit, and `notice` marks
+/// a friendly not-sent landing (`empty`, `busy`, or `error`), so
+/// a player is never handed a raw error page.
 #[derive(Default)]
 struct ReaderView {
     signed_in: bool,
     can_edit: bool,
     csrf: String,
     sent: bool,
+    notice: Option<&'static str>,
 }
 
 /// The wiki's text pages, in address order. A page is a scroll
@@ -1743,23 +1750,35 @@ main pre {{ font-family: inherit; text-align: center; line-height: 1.3; }}
 /// button, posting to `/{book}/feedback/submit` — under the reader's
 /// prefix route, never the exact `/wiki/feedback` address, which the
 /// public vhost answers itself with a redirect for every method, so
-/// a POST there would never reach this instance. The form renders for
-/// everyone; a signed-out visitor is told plainly that the note is
-/// written only once they sign in (the endpoint refuses a
-/// signed-out POST — see `submit_feedback`). A signed-in session's
-/// CSRF token rides as a hidden field, exactly as the session
-/// machinery requires of every write. After a successful submit
-/// the page lands back here with the thank-you note showing.
+/// a POST there would never reach this instance. The form renders
+/// for everyone, and everyone may send: a signed-in note lands
+/// under the private-book write policy (its CSRF token rides as a
+/// hidden field, exactly as the session machinery requires of
+/// every write), and a signed-out note lands as a PENDING note in
+/// the same private book — held for the team's read, displayed
+/// nowhere (see `submit_feedback`). A hidden trap field rides
+/// along; a real browser never fills it. After a successful
+/// submit the page lands back here with the thank-you note
+/// showing; a note that could not be taken lands back here too,
+/// with a friendly word about why — never a raw error page.
 fn feedback_form_html(book: &str, view: &ReaderView) -> String {
     let mut out = String::new();
     if view.sent {
         out.push_str("<p class=\"thanks\"><strong>Thank you!</strong> Your note is in the feedback book — we read every one.</p>\n");
     }
-    if !view.signed_in {
-        out.push_str(&format!(
-            "<p>To send your note, <a href=\"/{book}/?edit=1\">sign in</a> first — any signed-in account can leave feedback. Reading never needs a sign-in; writing does, and a note is never written without one.</p>\n"
-        ));
+    match view.notice {
+        Some("empty") => {
+            out.push_str("<p class=\"thanks\"><strong>Almost!</strong> Your note needs a fox name and a few words — nothing was sent. Please write both, then send again.</p>\n");
+        }
+        Some("busy") => {
+            out.push_str("<p class=\"thanks\"><strong>Thank you!</strong> Lots of notes are arriving at once, so yours was not sent. Please wait a little while, then send it again.</p>\n");
+        }
+        Some("error") => {
+            out.push_str("<p class=\"thanks\"><strong>Sorry!</strong> Something went wrong on our side, and your note was not saved. Please try again in a little while.</p>\n");
+        }
+        _ => {}
     }
+    out.push_str("<p>Leave a note for the fox team — no sign-in needed. Your note goes to the team only; it is never posted on the wiki.</p>\n");
     let csrf = if view.csrf.is_empty() {
         String::new()
     } else {
@@ -1769,6 +1788,7 @@ fn feedback_form_html(book: &str, view: &ReaderView) -> String {
         r##"<form class="feedback" action="/{book}/feedback/submit" method="post">
 <label>Your fox name<br><input name="fox_name" maxlength="80" required></label>
 <label>Your note<br><textarea name="note" rows="6" required></textarea></label>
+<p style="display:none" aria-hidden="true"><label>Leave this field empty<br><input name="website" tabindex="-1" autocomplete="off"></label></p>
 {csrf}<p><button type="submit">Send feedback</button></p>
 </form>
 "##
@@ -2116,16 +2136,29 @@ fn reader_search_page(catalog: &DemoCatalog, book: &str, query: &str, view: &Rea
     reader_generated_page(book, &site_title, &doc_title, view, &main_html, &router)
 }
 
+/// The feedback form's friendly not-sent landing, from the
+/// `notice` query parameter: only the three known keys are
+/// honoured; anything else is no notice at all.
+fn feedback_notice(path: &str) -> Option<&'static str> {
+    match query_param(path, "notice").as_deref() {
+        Some("empty") => Some("empty"),
+        Some("busy") => Some("busy"),
+        Some("error") => Some("error"),
+        _ => None,
+    }
+}
+
 /// The reader view for the session asking, if any.
-fn reader_view(gate: &Gate, headers: &HashMap<String, String>, sent: bool) -> ReaderView {
+fn reader_view(gate: &Gate, headers: &HashMap<String, String>, sent: bool, notice: Option<&'static str>) -> ReaderView {
     match gate.session(headers) {
         Some(session) => ReaderView {
             signed_in: true,
             can_edit: gate.is_editor(&session),
             csrf: session.csrf.clone(),
             sent,
+            notice,
         },
-        None => ReaderView { sent, ..ReaderView::default() },
+        None => ReaderView { sent, notice, ..ReaderView::default() },
     }
 }
 
@@ -2143,12 +2176,89 @@ fn parse_form_body(body: &str) -> HashMap<String, String> {
     out
 }
 
+/// Bounds how fast unsigned (pending) feedback may arrive, per
+/// sender and overall. The pending lane is a holding pen — the
+/// notes are never displayed, only read by the team — so the
+/// shaping is deliberately light: a handful of notes per sender
+/// per window, a modest overall rate, and a bounded map that
+/// clears rather than grows (the heat cache's discipline).
+/// In-memory only: a restart resets it, which is fine here.
+struct PendingFeedbackLimiter {
+    window: std::time::Duration,
+    per_key_max: usize,
+    global_max: usize,
+    by_key: std::collections::HashMap<String, Vec<std::time::Instant>>,
+    all: Vec<std::time::Instant>,
+}
+
+impl PendingFeedbackLimiter {
+    fn new() -> Self {
+        PendingFeedbackLimiter {
+            window: std::time::Duration::from_secs(600),
+            per_key_max: 5,
+            global_max: 60,
+            by_key: std::collections::HashMap::new(),
+            all: Vec::new(),
+        }
+    }
+
+    fn admit(&mut self, key: &str) -> bool {
+        self.admit_at(key, std::time::Instant::now())
+    }
+
+    fn admit_at(&mut self, key: &str, now: std::time::Instant) -> bool {
+        if self.by_key.len() > 10_000 {
+            self.by_key.clear();
+        }
+        if let Some(cutoff) = now.checked_sub(self.window) {
+            self.all.retain(|t| *t > cutoff);
+            self.by_key.retain(|_, hits| {
+                hits.retain(|t| *t > cutoff);
+                !hits.is_empty()
+            });
+        }
+        if self.all.len() >= self.global_max {
+            return false;
+        }
+        let hits = self.by_key.entry(key.to_string()).or_default();
+        if hits.len() >= self.per_key_max {
+            return false;
+        }
+        hits.push(now);
+        self.all.push(now);
+        true
+    }
+}
+
+/// The sender key for the pending lane's rate limit: the public
+/// vhost names the real sender (`X-Real-IP`, else the first
+/// `X-Forwarded-For` hop); direct access falls back to the
+/// connection's own address.
+fn pending_feedback_key(headers: &HashMap<String, String>, stream: &std::net::TcpStream) -> String {
+    for name in ["x-real-ip", "x-forwarded-for"] {
+        if let Some(value) = headers.get(name) {
+            if let Some(first) = value.split(',').next() {
+                let first = first.trim();
+                if !first.is_empty() {
+                    return first.to_string();
+                }
+            }
+        }
+    }
+    stream
+        .peer_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
 /// Append one feedback note as a new scroll of the feedback book:
 /// the first free scroll address from the book's start, holding
-/// the fox name, a blank line, and the note. The book file is
-/// opened, written, and saved through the same MappedLattice the
-/// editor saves with.
-fn append_feedback_note(path: &std::path::Path, name: &str, note: &str) -> Result<libphext::phext::Coordinate, String> {
+/// the fox name, a blank line, and the note. A pending note (sent
+/// without a sign-in) carries a PENDING first line saying so, so
+/// the team's read tells the two lanes apart at a glance. The
+/// book file is opened, written, and saved through the same
+/// MappedLattice the editor saves with.
+fn append_feedback_note(path: &std::path::Path, name: &str, note: &str, pending: bool) -> Result<libphext::phext::Coordinate, String> {
     let mut lattice = MappedLattice::open(path).map_err(|e| format!("cannot open the feedback book: {e}"))?;
     let mut coord = libphext::phext::default_coordinate();
     let mut guard = 0usize;
@@ -2159,7 +2269,12 @@ fn append_feedback_note(path: &std::path::Path, name: &str, note: &str) -> Resul
             return Err("the feedback book has no free scroll".to_string());
         }
     }
-    if !lattice.write_scroll(coord, format!("{name}\n\n{note}\n")) {
+    let text = if pending {
+        format!("PENDING — sent without a sign-in, waiting for a read\n{name}\n\n{note}\n")
+    } else {
+        format!("{name}\n\n{note}\n")
+    };
+    if !lattice.write_scroll(coord, text) {
         return Err("the feedback book refused the note".to_string());
     }
     lattice.save().map_err(|e| format!("cannot save the feedback book: {e}"))?;
@@ -2173,13 +2288,20 @@ fn append_feedback_note(path: &std::path::Path, name: &str, note: &str) -> Resul
 /// method at `/wiki/feedback`, while `/wiki/feedback/submit` rides
 /// the `/wiki/` prefix proxy to this instance.
 ///
-/// The write rides the private-book write policy (EE 1198), applied
-/// to this book by name rather than by which book is open: the
-/// book must be operator-listed private, the caller must hold any
-/// valid session (an editor's place is NOT required — that is the
-/// policy's whole point), and the session's CSRF token must match,
-/// exactly as `Gate::admit` requires of an editor's write. A
-/// signed-out POST is refused before anything is read or written.
+/// Two lanes land in the same private book, told apart in the book
+/// itself. A signed-in note rides the private-book write policy
+/// (EE 1198), applied to this book by name rather than by which
+/// book is open: the book must be operator-listed private, the
+/// caller must hold any valid session (an editor's place is NOT
+/// required — that is the policy's whole point), and the session's
+/// CSRF token must match, exactly as `Gate::admit` requires of an
+/// editor's write. A signed-out note lands as a PENDING note: the
+/// book is private and nothing in it is ever displayed, so an
+/// unsigned note is a holding pen, not a publication — shaped by
+/// the form's hidden trap field and a per-sender rate limit (see
+/// `PendingFeedbackLimiter`). Either way the player lands back on
+/// the Feedback page — the thank-you, or a friendly word about why
+/// a note was not taken — never a raw error page.
 fn submit_feedback(
     stream: &mut std::net::TcpStream,
     reader: &mut BufReader<std::net::TcpStream>,
@@ -2187,10 +2309,6 @@ fn submit_feedback(
     state: &Arc<Mutex<AppState>>,
     gate: &Gate,
 ) {
-    let Some(session) = gate.session(headers) else {
-        send_response(stream, 401, "text/plain; charset=utf-8", b"sign in to leave feedback: reading never needs a sign-in, writing does", CacheClass::NoStore, headers, false);
-        return;
-    };
     let (private, target) = {
         let st = state.lock().unwrap();
         (st.is_private_name("feedback"), st.hosted_phext("feedback"))
@@ -2205,26 +2323,56 @@ fn submit_feedback(
     };
     let body = read_body(reader, headers);
     let form = parse_form_body(&body);
-    if !gate.is_local() {
-        let token = form
-            .get("phext_csrf")
-            .map(String::as_str)
-            .or_else(|| headers.get("x-csrf-token").map(String::as_str))
-            .unwrap_or("");
-        if !gate.oauth().csrf_matches(&session, token) {
-            send_response(stream, 403, "text/plain; charset=utf-8", b"that request did not match this sign-in", CacheClass::NoStore, headers, false);
-            return;
-        }
+    // The trap field: a real browser never fills it. A submission
+    // that does gets the thank-you landing, and nothing is written.
+    if form.get("website").map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        send_redirect(stream, "/wiki/feedback?sent=1", headers);
+        return;
     }
     let name = form.get("fox_name").map(|s| s.trim().to_string()).unwrap_or_default();
     let note = form.get("note").map(|s| s.trim().to_string()).unwrap_or_default();
-    if name.is_empty() || name.chars().count() > 80 || name.contains('\n') || note.is_empty() || note.chars().count() > 4000 {
-        send_response(stream, 400, "text/plain; charset=utf-8", b"a feedback note needs a fox name (one line, up to 80 characters) and a note (up to 4000 characters)", CacheClass::NoStore, headers, false);
-        return;
-    }
-    match append_feedback_note(&target, &name, &note) {
-        Ok(_) => send_redirect(stream, "/wiki/feedback?sent=1", headers),
-        Err(e) => send_response(stream, 500, "text/plain; charset=utf-8", e.as_bytes(), CacheClass::NoStore, headers, false),
+    let fields_ok = !(name.is_empty() || name.chars().count() > 80 || name.contains('\n') || note.is_empty() || note.chars().count() > 4000);
+    match gate.session(headers) {
+        Some(session) => {
+            if !gate.is_local() {
+                let token = form
+                    .get("phext_csrf")
+                    .map(String::as_str)
+                    .or_else(|| headers.get("x-csrf-token").map(String::as_str))
+                    .unwrap_or("");
+                if !gate.oauth().csrf_matches(&session, token) {
+                    send_response(stream, 403, "text/plain; charset=utf-8", b"that request did not match this sign-in", CacheClass::NoStore, headers, false);
+                    return;
+                }
+            }
+            if !fields_ok {
+                send_redirect(stream, "/wiki/feedback?notice=empty", headers);
+                return;
+            }
+            match append_feedback_note(&target, &name, &note, false) {
+                Ok(_) => send_redirect(stream, "/wiki/feedback?sent=1", headers),
+                Err(_) => send_redirect(stream, "/wiki/feedback?notice=error", headers),
+            }
+        }
+        None => {
+            if !fields_ok {
+                send_redirect(stream, "/wiki/feedback?notice=empty", headers);
+                return;
+            }
+            let key = pending_feedback_key(headers, stream);
+            let admitted = {
+                let mut st = state.lock().unwrap();
+                st.feedback_pending.admit(&key)
+            };
+            if !admitted {
+                send_redirect(stream, "/wiki/feedback?notice=busy", headers);
+                return;
+            }
+            match append_feedback_note(&target, &name, &note, true) {
+                Ok(_) => send_redirect(stream, "/wiki/feedback?sent=1", headers),
+                Err(_) => send_redirect(stream, "/wiki/feedback?notice=error", headers),
+            }
+        }
     }
 }
 
@@ -2278,7 +2426,7 @@ fn handle_reader_routes(
     let Some(catalog) = catalog else {
         return false;
     };
-    let view = reader_view(gate, headers, query_param(path, "sent").as_deref() == Some("1"));
+    let view = reader_view(gate, headers, query_param(path, "sent").as_deref() == Some("1"), feedback_notice(path));
     let page_html = if tail == "all" {
         Some(reader_index_page(&catalog, book, &view))
     } else if tail == "search" {
@@ -2991,7 +3139,7 @@ fn handle_request(
                 // Feedback page directly (that is the form the
                 // public feedback door's redirect lands on), and it
                 // must show the thank-you state when served.
-                let view = reader_view(gate, &headers, query_param(&path, "sent").as_deref() == Some("1"));
+                let view = reader_view(gate, &headers, query_param(&path, "sent").as_deref() == Some("1"), feedback_notice(&path));
                 let page = reader_page(&catalog, &link.name, coord, &view);
                 match method.as_str() {
                     "GET" => send_response(stream, 200, HTML, page.as_bytes(), CacheClass::Shell, &headers, false),
@@ -15454,14 +15602,17 @@ mod demo_tests {
         assert!(body.contains("No page mentions"), "{body}");
 
         // The Feedback page carries the form, and says plainly that
-        // a signed-out note is not written.
+        // no sign-in is needed and the note is never posted.
         let (status, body) = exchange(port, "GET /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("class=\"feedback\""), "{body}");
         assert!(body.contains("name=\"fox_name\""), "{body}");
         assert!(body.contains("name=\"note\""), "{body}");
         assert!(body.contains("Send feedback"), "{body}");
-        assert!(body.contains("sign in</a> first"), "{body}");
+        assert!(body.contains("no sign-in needed"), "{body}");
+        assert!(body.contains("never posted on the wiki"), "{body}");
+        // The trap field rides along, hidden.
+        assert!(body.contains("name=\"website\""), "{body}");
         // The form posts to the submit path under the reader's
         // prefix route — never the exact /wiki/feedback address,
         // which the public vhost's feedback door redirects for
@@ -15469,16 +15620,59 @@ mod demo_tests {
         assert!(body.contains("action=\"/wiki/feedback/submit\""), "{body}");
         assert!(!body.contains("action=\"/wiki/feedback\""), "{body}");
 
-        // A signed-out POST is refused and the book is untouched.
-        let before = std::fs::read(&feedback_path).unwrap();
+        // A signed-out POST is no longer refused: the note lands
+        // in the private feedback book as a PENDING scroll — held
+        // for the team's read, displayed nowhere — and the answer
+        // is the thank-you landing, never a raw error page.
         let form = "fox_name=Speedy+Fox&note=Loved+the+gravity+dial";
         let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
-        let (status, _) = exchange(port, &request);
-        assert_eq!(status, 401);
+        let (status, body) = exchange(port, &request);
+        assert_eq!(status, 302, "{body}");
+        assert!(body.contains("/wiki/feedback?sent=1"), "{body}");
+        let book = String::from_utf8_lossy(&std::fs::read(&feedback_path).unwrap()).into_owned();
+        assert!(book.contains("PENDING — sent without a sign-in"), "{book}");
+        assert!(book.contains("Speedy Fox"), "{book}");
+        assert!(book.contains("Loved the gravity dial"), "{book}");
+
+        // The trap field: a submission that fills it gets the
+        // thank-you landing, and nothing is written.
+        let before = std::fs::read(&feedback_path).unwrap();
+        let form = "fox_name=Bot&note=spammy&website=http%3A%2F%2Fexample.invalid";
+        let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let (status, body) = exchange(port, &request);
+        assert_eq!(status, 302, "{body}");
+        assert!(body.contains("sent=1"), "{body}");
+        assert_eq!(std::fs::read(&feedback_path).unwrap(), before);
+
+        // An empty note is turned away kindly: the friendly
+        // not-sent landing, and the book is untouched.
+        let form = "fox_name=Speedy+Fox&note=";
+        let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let (status, body) = exchange(port, &request);
+        assert_eq!(status, 302, "{body}");
+        assert!(body.contains("notice=empty"), "{body}");
+        assert_eq!(std::fs::read(&feedback_path).unwrap(), before);
+
+        // The unsigned lane is rate-limited per sender: five notes
+        // from one sender land, the sixth is turned away kindly.
+        for i in 0..5 {
+            let form = format!("fox_name=Busy+Fox&note=Note+number+{i}");
+            let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 198.51.100.23\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+            let (status, body) = exchange(port, &request);
+            assert_eq!(status, 302, "{body}");
+            assert!(body.contains("sent=1"), "{body}");
+        }
+        let before = std::fs::read(&feedback_path).unwrap();
+        let form = "fox_name=Busy+Fox&note=One+too+many";
+        let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 198.51.100.23\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let (status, body) = exchange(port, &request);
+        assert_eq!(status, 302, "{body}");
+        assert!(body.contains("notice=busy"), "{body}");
         assert_eq!(std::fs::read(&feedback_path).unwrap(), before);
 
         // A signed-in POST without the session's CSRF token is
         // refused too, and the book is still untouched.
+        let form = "fox_name=Speedy+Fox&note=Loved+the+gravity+dial";
         let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\n{cookie}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
         let (status, _) = exchange(port, &request);
         assert_eq!(status, 403);
@@ -15496,6 +15690,10 @@ mod demo_tests {
         assert!(book.contains("Speedy Fox"), "{book}");
         assert!(book.contains("Loved the gravity dial"), "{book}");
         assert!(book.contains("the feedback book"), "the earlier scroll survives: {book}");
+        // The signed-in note carries no PENDING mark: the count is
+        // still the six unsigned notes from the lane checks above
+        // (one Speedy Fox, five Busy Fox).
+        assert_eq!(book.matches("PENDING — sent without a sign-in").count(), 6, "{book}");
 
         // The thank-you state shows on the landing page.
         let request = format!("GET /wiki/feedback?sent=1 HTTP/1.1\r\nHost: localhost\r\n{cookie}Connection: close\r\n\r\n");
@@ -15517,6 +15715,21 @@ mod demo_tests {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("<h1>Feedback</h1>"), "{body}");
         assert!(!body.contains("Thank you!"), "{body}");
+    }
+
+    #[test]
+    fn pending_feedback_limiter_bounds_per_sender_and_window() {
+        let mut limiter = PendingFeedbackLimiter::new();
+        let t0 = std::time::Instant::now();
+        for i in 0..5 {
+            assert!(limiter.admit_at("sender-a", t0 + std::time::Duration::from_secs(i)));
+        }
+        // The sixth note inside the window is turned away.
+        assert!(!limiter.admit_at("sender-a", t0 + std::time::Duration::from_secs(6)));
+        // Another sender is not bound by the first sender's limit.
+        assert!(limiter.admit_at("sender-b", t0 + std::time::Duration::from_secs(6)));
+        // After the window, the first sender may send again.
+        assert!(limiter.admit_at("sender-a", t0 + std::time::Duration::from_secs(601)));
     }
 
     #[test]
