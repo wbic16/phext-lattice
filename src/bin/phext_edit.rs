@@ -1564,6 +1564,23 @@ struct ReaderView {
     csrf: String,
     sent: bool,
     notice: Option<&'static str>,
+    /// The Feedback page's public posts (newest first), projected
+    /// from the feedback book at render time by the call sites —
+    /// only scrolls whose first line is exactly `PUBLIC` ever
+    /// appear here (see `feedback_public_posts`).
+    feedback_posts: Vec<FeedbackPost>,
+    /// Coordinate strings this visitor has already voted for,
+    /// from the `nf_votes` cookie.
+    voted: Vec<String>,
+}
+
+/// One public feedback post, projected from one feedback-book
+/// scroll whose first line is exactly `PUBLIC`.
+struct FeedbackPost {
+    coord: libphext::phext::Coordinate,
+    name: String,
+    note: String,
+    votes: u64,
 }
 
 /// The wiki's text pages, in address order. A page is a scroll
@@ -1780,7 +1797,7 @@ main pre {{ font-family: inherit; text-align: center; line-height: 1.3; }}
 fn feedback_form_html(book: &str, view: &ReaderView) -> String {
     let mut out = String::new();
     if view.sent {
-        out.push_str("<p class=\"thanks\"><strong>Thank you!</strong> Your note is in the feedback book — we read every one.</p>\n");
+        out.push_str("<p class=\"thanks\"><strong>Thank you!</strong> Your note is posted below — everyone can see it, and players can vote for the notes they like best.</p>\n");
     }
     match view.notice {
         Some("empty") => {
@@ -1794,7 +1811,7 @@ fn feedback_form_html(book: &str, view: &ReaderView) -> String {
         }
         _ => {}
     }
-    out.push_str("<p>Leave a note for the fox team — no sign-in needed. Your note goes to the team only; it is never posted on the wiki.</p>\n");
+    out.push_str("<p>Leave a note for the fox team — no sign-in needed. Notes are posted here for everyone to see. Please keep them kind and about the game.</p>\n");
     let csrf = if view.csrf.is_empty() {
         String::new()
     } else {
@@ -1809,6 +1826,27 @@ fn feedback_form_html(book: &str, view: &ReaderView) -> String {
 </form>
 "##
     ));
+    // The public list: every post the projection brought in,
+    // newest first, with its count and either an Upvote button or
+    // the word that this visitor already voted for it.
+    out.push_str("<h2>What players are saying</h2>\n");
+    if view.feedback_posts.is_empty() {
+        out.push_str("<p>No notes yet — yours could be the first.</p>\n");
+    }
+    for post in &view.feedback_posts {
+        let coord = post.coord.to_string();
+        let note = html_escape(&post.note).replace('\n', "<br>");
+        let name = html_escape(&post.name);
+        out.push_str(&format!("<div class=\"feedback-post\">\n<p>{note}</p>\n<p>— {name} · ▲ {}</p>\n", post.votes));
+        if view.voted.iter().any(|c| c == &coord) {
+            out.push_str("<p>You voted for this one</p>\n");
+        } else {
+            out.push_str(&format!(
+                "<form class=\"upvote\" action=\"/{book}/feedback/upvote\" method=\"post\"><input type=\"hidden\" name=\"post\" value=\"{coord}\"><p><button type=\"submit\">Upvote</button></p></form>\n"
+            ));
+        }
+        out.push_str("</div>\n");
+    }
     out
 }
 
@@ -2173,6 +2211,7 @@ fn reader_view(gate: &Gate, headers: &HashMap<String, String>, sent: bool, notic
             csrf: session.csrf.clone(),
             sent,
             notice,
+            ..ReaderView::default()
         },
         None => ReaderView { sent, notice, ..ReaderView::default() },
     }
@@ -2267,14 +2306,85 @@ fn pending_feedback_key(headers: &HashMap<String, String>, stream: &std::net::Tc
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
+/// The feedback book's public posts, projected at render time:
+/// a scroll appears ONLY if its first line is exactly `PUBLIC`.
+/// Everything else — pre-forum PENDING scrolls, PULLED posts, the
+/// book's home scroll, any plain unflagged scroll — stays private
+/// by construction. Post format (see `append_feedback_note`):
+/// line 1 `PUBLIC`, line 2 `votes: N`, line 3 the fox name, a
+/// blank line, then the note. Returned newest first (append order
+/// is coordinate order, so: coordinate order, reversed).
+fn feedback_public_posts(path: &std::path::Path) -> Vec<FeedbackPost> {
+    let Ok(lattice) = MappedLattice::open(path) else {
+        return Vec::new();
+    };
+    let mut coords = lattice.populated_coordinates();
+    coords.sort();
+    let mut posts = Vec::new();
+    for coord in coords {
+        let text = lattice.read_scroll(&coord).unwrap_or_default();
+        let mut lines = text.lines();
+        if lines.next() != Some("PUBLIC") {
+            continue;
+        }
+        let votes = lines
+            .next()
+            .and_then(|line| line.strip_prefix("votes: "))
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let name = lines.next().unwrap_or_default().to_string();
+        let rest: Vec<&str> = lines.collect();
+        let note = rest.join("\n").trim().to_string();
+        posts.push(FeedbackPost { coord, name, note, votes });
+    }
+    posts.reverse();
+    posts
+}
+
+/// The coordinates this visitor has voted for, from the `nf_votes`
+/// cookie (comma-joined coordinate strings). No generic cookie
+/// reader exists in the reader code; this small one reads only
+/// this cookie from the `Cookie` header.
+fn voted_coords(headers: &HashMap<String, String>) -> Vec<String> {
+    let Some(cookie) = headers.get("cookie") else {
+        return Vec::new();
+    };
+    for part in cookie.split(';') {
+        if let Some(value) = part.trim().strip_prefix("nf_votes=") {
+            return value.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Fill a reader view with the Feedback page's post list and this
+/// visitor's voted set, reading the hosted feedback book the same
+/// way `submit_feedback` resolves it. Only the Feedback page's
+/// renders call this, so only that page pays the read.
+fn fill_feedback_view(view: &mut ReaderView, state: &Arc<Mutex<AppState>>, headers: &HashMap<String, String>) {
+    let target = {
+        let st = state.lock().unwrap();
+        if st.is_private_name("feedback") {
+            st.hosted_phext("feedback")
+        } else {
+            None
+        }
+    };
+    if let Some(path) = target {
+        view.feedback_posts = feedback_public_posts(&path);
+    }
+    view.voted = voted_coords(headers);
+}
+
 /// Append one feedback note as a new scroll of the feedback book:
-/// the first free scroll address from the book's start, holding
-/// the fox name, a blank line, and the note. A pending note (sent
-/// without a sign-in) carries a PENDING first line saying so, so
-/// the team's read tells the two lanes apart at a glance. The
-/// book file is opened, written, and saved through the same
+/// the first free scroll address from the book's start. Every new
+/// note, from either lane, is a forum post: first line `PUBLIC`
+/// (the public flag — the operator flips it to `PULLED` to take
+/// the post off the page), second line `votes: 0` (written only
+/// by the server), then the fox name, a blank line, and the note.
+/// The book file is opened, written, and saved through the same
 /// MappedLattice the editor saves with.
-fn append_feedback_note(path: &std::path::Path, name: &str, note: &str, pending: bool) -> Result<libphext::phext::Coordinate, String> {
+fn append_feedback_note(path: &std::path::Path, name: &str, note: &str) -> Result<libphext::phext::Coordinate, String> {
     let mut lattice = MappedLattice::open(path).map_err(|e| format!("cannot open the feedback book: {e}"))?;
     let mut coord = libphext::phext::default_coordinate();
     let mut guard = 0usize;
@@ -2285,11 +2395,7 @@ fn append_feedback_note(path: &std::path::Path, name: &str, note: &str, pending:
             return Err("the feedback book has no free scroll".to_string());
         }
     }
-    let text = if pending {
-        format!("PENDING — sent without a sign-in, waiting for a read\n{name}\n\n{note}\n")
-    } else {
-        format!("{name}\n\n{note}\n")
-    };
+    let text = format!("PUBLIC\nvotes: 0\n{name}\n\n{note}\n");
     if !lattice.write_scroll(coord, text) {
         return Err("the feedback book refused the note".to_string());
     }
@@ -2365,7 +2471,7 @@ fn submit_feedback(
                 send_redirect(stream, "/wiki/feedback?notice=empty", headers);
                 return;
             }
-            match append_feedback_note(&target, &name, &note, false) {
+            match append_feedback_note(&target, &name, &note) {
                 Ok(_) => send_redirect(stream, "/wiki/feedback?sent=1", headers),
                 Err(_) => send_redirect(stream, "/wiki/feedback?notice=error", headers),
             }
@@ -2384,11 +2490,87 @@ fn submit_feedback(
                 send_redirect(stream, "/wiki/feedback?notice=busy", headers);
                 return;
             }
-            match append_feedback_note(&target, &name, &note, true) {
+            match append_feedback_note(&target, &name, &note) {
                 Ok(_) => send_redirect(stream, "/wiki/feedback?sent=1", headers),
                 Err(_) => send_redirect(stream, "/wiki/feedback?notice=error", headers),
             }
         }
+    }
+}
+
+/// POST /wiki/feedback/upvote — one vote for one public post.
+/// The form field `post` names the post's coordinate. One vote
+/// per visitor per post, kept in the `nf_votes` cookie (no
+/// account): if the cookie already holds the coordinate, or the
+/// scroll is missing or not `PUBLIC`, nothing is written and no
+/// cookie is set — the visitor just lands back on the Feedback
+/// page. Otherwise the scroll's `votes:` line alone is rewritten
+/// in place, and the landing carries the updated cookie.
+fn upvote_feedback(
+    stream: &mut std::net::TcpStream,
+    reader: &mut BufReader<std::net::TcpStream>,
+    headers: &HashMap<String, String>,
+    state: &Arc<Mutex<AppState>>,
+) {
+    let (private, target) = {
+        let st = state.lock().unwrap();
+        (st.is_private_name("feedback"), st.hosted_phext("feedback"))
+    };
+    if !private {
+        send_response(stream, 403, "text/plain; charset=utf-8", b"the feedback book is not under the private-book write policy on this server", CacheClass::NoStore, headers, false);
+        return;
+    }
+    let Some(target) = target else {
+        send_response(stream, 404, "text/plain; charset=utf-8", b"no feedback book is hosted here", CacheClass::NoStore, headers, false);
+        return;
+    };
+    let body = read_body(reader, headers);
+    let form = parse_form_body(&body);
+    let coord = form.get("post").and_then(|s| parse_coordinate(s));
+    let Some(coord) = coord else {
+        send_redirect(stream, "/wiki/feedback", headers);
+        return;
+    };
+    let coord_key = coord.to_string();
+    let mut voted = voted_coords(headers);
+    if voted.iter().any(|c| c == &coord_key) {
+        send_redirect(stream, "/wiki/feedback", headers);
+        return;
+    }
+    let counted = (|| -> Option<()> {
+        let mut lattice = MappedLattice::open(&target).ok()?;
+        let text = lattice.read_scroll(&coord)?;
+        let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+        if lines.first().map(|s| s.as_str()) != Some("PUBLIC") {
+            return None;
+        }
+        let votes: u64 = lines
+            .get(1)
+            .and_then(|line| line.strip_prefix("votes: "))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or(0);
+        if lines.len() < 2 {
+            lines.push(format!("votes: {}", votes + 1));
+        } else {
+            lines[1] = format!("votes: {}", votes + 1);
+        }
+        let mut new_text = lines.join("\n");
+        if text.ends_with('\n') {
+            new_text.push('\n');
+        }
+        if !lattice.write_scroll(coord, new_text) {
+            return None;
+        }
+        lattice.save().ok()?;
+        Some(())
+    })();
+    match counted {
+        Some(()) => {
+            voted.push(coord_key);
+            let cookie = format!("nf_votes={}; Path=/wiki; Max-Age=31536000; SameSite=Lax", voted.join(","));
+            send_redirect_extra(stream, "/wiki/feedback", headers, &[("Set-Cookie", cookie.as_str())]);
+        }
+        None => send_redirect(stream, "/wiki/feedback", headers),
     }
 }
 
@@ -2426,6 +2608,14 @@ fn handle_reader_routes(
         submit_feedback(stream, reader, headers, state, gate);
         return true;
     }
+    // The upvote is three segments deep too, beside the submit.
+    if segments.first().copied() == Some(EXAMPLE_WIKI_NAME)
+        && method == "POST"
+        && segments.as_slice() == [EXAMPLE_WIKI_NAME, "feedback", "upvote"]
+    {
+        upvote_feedback(stream, reader, headers, state);
+        return true;
+    }
     let (Some(book), Some(tail), None) = (segments.first().copied(), segments.get(1).copied(), segments.get(2).copied()) else {
         return false;
     };
@@ -2450,10 +2640,15 @@ fn handle_reader_routes(
         Some(reader_search_page(&catalog, book, &query, &view))
     } else {
         let pages = reader_pages(&catalog);
-        pages
-            .iter()
-            .find(|p| p.slug == tail)
-            .map(|p| reader_page(&catalog, book, p.coord, &view))
+        pages.iter().find(|p| p.slug == tail).map(|p| {
+            if p.slug == "feedback" {
+                let mut view = view;
+                fill_feedback_view(&mut view, state, headers);
+                reader_page(&catalog, book, p.coord, &view)
+            } else {
+                reader_page(&catalog, book, p.coord, &view)
+            }
+        })
     };
     match page_html {
         Some(html) => {
@@ -3155,7 +3350,10 @@ fn handle_request(
                 // Feedback page directly (that is the form the
                 // public feedback door's redirect lands on), and it
                 // must show the thank-you state when served.
-                let view = reader_view(gate, &headers, query_param(&path, "sent").as_deref() == Some("1"), feedback_notice(&path));
+                let mut view = reader_view(gate, &headers, query_param(&path, "sent").as_deref() == Some("1"), feedback_notice(&path));
+                if reader_pages(&catalog).iter().any(|p| p.coord == coord && p.slug == "feedback") {
+                    fill_feedback_view(&mut view, state, &headers);
+                }
                 let page = reader_page(&catalog, &link.name, coord, &view);
                 match method.as_str() {
                     "GET" => send_response(stream, 200, HTML, page.as_bytes(), CacheClass::Shell, &headers, false),
@@ -7886,6 +8084,30 @@ fn send_redirect(
     let body = format!("Redirecting to {location}\n");
     let head = format!(
         "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{}\r\n",
+        body.len(),
+        security_header_block(https)
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+/// `send_redirect` plus caller-supplied extra headers (the
+/// upvote landing's `Set-Cookie` rides this way).
+fn send_redirect_extra(
+    stream: &mut std::net::TcpStream,
+    location: &str,
+    headers: &HashMap<String, String>,
+    extra_headers: &[(&str, &str)],
+) {
+    let https = forwarded_https(headers);
+    let extra = extra_headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect::<String>();
+    let body = format!("Redirecting to {location}\n");
+    let head = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra}Connection: close\r\n{}\r\n",
         body.len(),
         security_header_block(https)
     );
@@ -15618,7 +15840,7 @@ mod demo_tests {
         assert!(body.contains("No page mentions"), "{body}");
 
         // The Feedback page carries the form, and says plainly that
-        // no sign-in is needed and the note is never posted.
+        // no sign-in is needed and notes are posted for everyone.
         let (status, body) = exchange(port, "GET /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("class=\"feedback\""), "{body}");
@@ -15626,7 +15848,12 @@ mod demo_tests {
         assert!(body.contains("name=\"note\""), "{body}");
         assert!(body.contains("Send feedback"), "{body}");
         assert!(body.contains("no sign-in needed"), "{body}");
-        assert!(body.contains("never posted on the wiki"), "{body}");
+        assert!(body.contains("Notes are posted here for everyone to see"), "{body}");
+        assert!(!body.contains("never posted on the wiki"), "{body}");
+        // The forum list renders under the form; with no public
+        // posts yet it carries the friendly first-note line.
+        assert!(body.contains("What players are saying"), "{body}");
+        assert!(body.contains("No notes yet — yours could be the first."), "{body}");
         // The trap field rides along, hidden.
         assert!(body.contains("name=\"website\""), "{body}");
         // The form posts to the submit path under the reader's
@@ -15637,18 +15864,28 @@ mod demo_tests {
         assert!(!body.contains("action=\"/wiki/feedback\""), "{body}");
 
         // A signed-out POST is no longer refused: the note lands
-        // in the private feedback book as a PENDING scroll — held
-        // for the team's read, displayed nowhere — and the answer
-        // is the thank-you landing, never a raw error page.
+        // in the feedback book as a PUBLIC forum post with a zero
+        // vote count, and the answer is the thank-you landing,
+        // never a raw error page.
         let form = "fox_name=Speedy+Fox&note=Loved+the+gravity+dial";
         let request = format!("POST /wiki/feedback/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
         let (status, body) = exchange(port, &request);
         assert_eq!(status, 302, "{body}");
         assert!(body.contains("/wiki/feedback?sent=1"), "{body}");
         let book = String::from_utf8_lossy(&std::fs::read(&feedback_path).unwrap()).into_owned();
-        assert!(book.contains("PENDING — sent without a sign-in"), "{book}");
+        assert!(book.contains("PUBLIC\nvotes: 0\nSpeedy Fox\n\nLoved the gravity dial"), "{book}");
+        assert!(!book.contains("PENDING"), "{book}");
         assert!(book.contains("Speedy Fox"), "{book}");
         assert!(book.contains("Loved the gravity dial"), "{book}");
+
+        // And the poster can see what they added: the post is in
+        // the rendered list, at zero votes, with an Upvote button.
+        let (status, body) = exchange(port, "GET /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("What players are saying"), "{body}");
+        assert!(body.contains("Loved the gravity dial"), "{body}");
+        assert!(body.contains("— Speedy Fox · ▲ 0"), "{body}");
+        assert!(body.contains("action=\"/wiki/feedback/upvote\""), "{body}");
 
         // The trap field: a submission that fills it gets the
         // thank-you landing, and nothing is written.
@@ -15706,10 +15943,12 @@ mod demo_tests {
         assert!(book.contains("Speedy Fox"), "{book}");
         assert!(book.contains("Loved the gravity dial"), "{book}");
         assert!(book.contains("the feedback book"), "the earlier scroll survives: {book}");
-        // The signed-in note carries no PENDING mark: the count is
-        // still the six unsigned notes from the lane checks above
-        // (one Speedy Fox, five Busy Fox).
-        assert_eq!(book.matches("PENDING — sent without a sign-in").count(), 6, "{book}");
+        // Both lanes write the forum format now: every note in the
+        // book is a PUBLIC post with votes: 0 (one Speedy Fox
+        // unsigned, five Busy Fox, one Speedy Fox signed in), and
+        // no PENDING mark remains anywhere.
+        assert_eq!(book.matches("PUBLIC\nvotes: 0").count(), 7, "{book}");
+        assert_eq!(book.matches("PENDING").count(), 0, "{book}");
 
         // The thank-you state shows on the landing page.
         let request = format!("GET /wiki/feedback?sent=1 HTTP/1.1\r\nHost: localhost\r\n{cookie}Connection: close\r\n\r\n");
@@ -15731,6 +15970,128 @@ mod demo_tests {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("<h1>Feedback</h1>"), "{body}");
         assert!(!body.contains("Thank you!"), "{body}");
+    }
+
+    #[test]
+    fn feedback_forum_projection_upvote_and_pull() {
+        // A fixture whose feedback book holds one scroll of every
+        // kind: the home scroll, a pre-forum PENDING note, a plain
+        // unflagged note, a PULLED post, and two PUBLIC posts.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.phext"), b"hello-real-file-marker").unwrap();
+        let mut fixture = MappedLattice::from_bytes(b"placeholder");
+        let _ = fixture.write_scroll(
+            parse_coordinate("1.1.1/1.1.1/1.1.1").unwrap(),
+            "# Test Wiki\n\nWelcome, traveler.\n\n## Pages in this wiki\n\n- [Feedback](#1.1.1/1.1.3/1.1.1)\n".to_string(),
+        );
+        let _ = fixture.write_scroll(
+            parse_coordinate("1.1.1/1.1.3/1.1.1").unwrap(),
+            "# Feedback\n\nLeave feedback and playtesting notes here, in your own words.\n".to_string(),
+        );
+        std::fs::write(dir.path().join("wiki.phext"), fixture.to_phext_bytes()).unwrap();
+        let mut fb = MappedLattice::from_bytes(b"placeholder");
+        let seed: [(&str, &str); 6] = [
+            ("1.1.1/1.1.1/1.1.1", "the feedback book\n"),
+            ("1.1.1/1.1.1/1.1.2", "PENDING — sent without a sign-in, waiting for a read\nQuiet Fox\n\nsecret pending words\n"),
+            ("1.1.1/1.1.1/1.1.3", "PULLED\nvotes: 4\nPulled Fox\n\npulled away words\n"),
+            ("1.1.1/1.1.1/1.1.4", "PUBLIC\nvotes: 2\nFirst Fox\n\nOlder public note\n"),
+            ("1.1.1/1.1.1/1.1.5", "PUBLIC\nvotes: 5\nSecond Fox\n\nNewer public note\n"),
+            ("1.1.1/1.1.2/1.1.1", "Plain Fox\n\nplain unflagged words\n"),
+        ];
+        for (coord, text) in seed {
+            let _ = fb.write_scroll(parse_coordinate(coord).unwrap(), text.to_string());
+        }
+        let feedback_path = dir.path().join("feedback.phext");
+        std::fs::write(&feedback_path, fb.to_phext_bytes()).unwrap();
+
+        let phext = dir.path().join("real.phext");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let lattice = MappedLattice::open(&phext).unwrap();
+        let mut app = AppState::new(lattice, phext.to_string_lossy().to_string());
+        app.phext_dir = Some(dir.path().to_string_lossy().to_string());
+        let hosted = app.hosted_phext(EXAMPLE_WIKI_NAME).expect("wiki is hosted");
+        let bytes = std::fs::read(&hosted).unwrap();
+        app.example_wiki = Some(Arc::new(DemoCatalog::load_example_wiki(bytes)));
+        app.private_books = vec!["feedback.phext".to_string()];
+        let state = Arc::new(Mutex::new(app));
+        let gate = Arc::new(Gate::new(Oauth::test_ready(), Editors::parse("")));
+        let demo = Arc::new(DemoCatalog::load());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().take(24).flatten() {
+                handle_request(&mut stream, &state, &gate, &demo);
+            }
+        });
+
+        // The list shows ONLY the PUBLIC posts, newest first, with
+        // name, text and count. PENDING, PULLED, plain and home
+        // scrolls never appear.
+        let (status, body) = exchange(port, "GET /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("What players are saying"), "{body}");
+        let newer = body.find("Newer public note").expect("newer post listed");
+        let older = body.find("Older public note").expect("older post listed");
+        assert!(newer < older, "newest first: {body}");
+        assert!(body.contains("— Second Fox · ▲ 5"), "{body}");
+        assert!(body.contains("— First Fox · ▲ 2"), "{body}");
+        assert!(!body.contains("secret pending words"), "{body}");
+        assert!(!body.contains("pulled away words"), "{body}");
+        assert!(!body.contains("plain unflagged words"), "{body}");
+        assert!(!body.contains("You voted for this one"), "{body}");
+
+        // First upvote (no cookie): the count moves and the
+        // landing sets the nf_votes cookie naming the post.
+        let form = "post=1.1.1%2F1.1.1%2F1.1.4";
+        let request = format!("POST /wiki/feedback/upvote HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let (status, body) = exchange(port, &request);
+        assert_eq!(status, 302, "{body}");
+        assert!(body.contains("Set-Cookie: nf_votes=1.1.1/1.1.1/1.1.4"), "{body}");
+        let book = String::from_utf8_lossy(&std::fs::read(&feedback_path).unwrap()).into_owned();
+        assert!(book.contains("PUBLIC\nvotes: 3\nFirst Fox"), "{book}");
+
+        // With the cookie, the page shows the voted state at ▲ 3.
+        let (status, body) = exchange(port, "GET /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nCookie: nf_votes=1.1.1/1.1.1/1.1.4\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("— First Fox · ▲ 3"), "{body}");
+        assert!(body.contains("You voted for this one"), "{body}");
+
+        // A second upvote carrying the cookie writes nothing.
+        let before = std::fs::read(&feedback_path).unwrap();
+        let request = format!("POST /wiki/feedback/upvote HTTP/1.1\r\nHost: localhost\r\nCookie: nf_votes=1.1.1/1.1.1/1.1.4\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+        let (status, _) = exchange(port, &request);
+        assert_eq!(status, 302);
+        assert_eq!(std::fs::read(&feedback_path).unwrap(), before);
+
+        // Votes for a PENDING or a PULLED coordinate write nothing.
+        for target in ["1.1.1%2F1.1.1%2F1.1.2", "1.1.1%2F1.1.1%2F1.1.3"] {
+            let form = format!("post={target}");
+            let request = format!("POST /wiki/feedback/upvote HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+            let (status, _) = exchange(port, &request);
+            assert_eq!(status, 302);
+            assert_eq!(std::fs::read(&feedback_path).unwrap(), before);
+        }
+
+        // The pull: flipping the first line to PULLED removes the
+        // post from the list; the scroll's other bytes stand.
+        let flip = |path: &std::path::Path, coord: &str, from: &str, to: &str| {
+            let mut lat = MappedLattice::open(path).unwrap();
+            let c = parse_coordinate(coord).unwrap();
+            let text = lat.read_scroll(&c).unwrap();
+            assert!(text.starts_with(from), "{text}");
+            let _ = lat.write_scroll(c, text.replacen(from, to, 1));
+            lat.save().unwrap();
+        };
+        flip(&feedback_path, "1.1.1/1.1.1/1.1.5", "PUBLIC", "PULLED");
+        let (status, body) = exchange(port, "GET /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("Newer public note"), "{body}");
+        let book = String::from_utf8_lossy(&std::fs::read(&feedback_path).unwrap()).into_owned();
+        assert!(book.contains("PULLED\nvotes: 5\nSecond Fox\n\nNewer public note"), "{book}");
+        // Flip back: the post returns.
+        flip(&feedback_path, "1.1.1/1.1.1/1.1.5", "PULLED", "PUBLIC");
+        let (status, body) = exchange(port, "GET /wiki/feedback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Newer public note"), "{body}");
     }
 
     #[test]
