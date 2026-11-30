@@ -4,7 +4,7 @@
 # the nginx site. Latches and the managed-file marker are documented in
 # deploy/deploy.md.
 #
-#   bash deploy/deploy.sh [--check] [--no-tls] [--no-redirect]
+#   bash deploy/deploy.sh [--check] [--no-tls] [--no-redirect] [--tag TAG]
 #                         [--force-nginx] [--domain edit.phext.io]
 #
 # Run as a sudo-capable account (ubuntu), except --check / --dry-run, which
@@ -26,6 +26,10 @@
 set -euo pipefail
 
 BRANCH="${BRANCH:-exo}"
+# Provenance rule (Will, 2026-11-29): a deploy ships an annotated tag on
+# the exo branch, never a bare branch HEAD. --tag names that tag; the
+# build section verifies it and refuses to deploy anything else.
+DEPLOY_TAG="${DEPLOY_TAG:-}"
 PORT="${PORT:-8080}"
 DOMAIN="${DOMAIN:-edit.phext.io}"
 PHEXT_HOME="${PHEXT_HOME:-choose-your-own-adventure.phext}"
@@ -70,11 +74,18 @@ deploy/deploy.md.
 
   bash deploy/deploy.sh [--check] [--no-tls] [--no-redirect]
                         [--force-nginx] [--domain NAME] [--port N] [--branch NAME]
+                        [--tag TAG]
 
 --check, --dry-run   Render the nginx site and self-test the file latch.
                      Does not build, restart, or write outside a temp dir.
 --force-nginx        Replace a hand-edited nginx site (same as PHEXT_NGINX_FORCE=1).
                      The previous file is kept beside it as a .bak-* copy.
+--tag TAG            Deploy exactly this annotated tag on the --branch line
+                     (provenance rule: deploys ship a tag, never a bare HEAD).
+                     The tag is fetched, checked to be annotated, checked to
+                     sit on origin/<branch>, and HEAD is verified against it;
+                     any mismatch refuses the deploy. Without --tag the branch
+                     HEAD is deployed with a loud warning.
 --no-tls             Do not run certbot.
 --no-redirect        Do not change the ${OLD_SITE} /editor locations.
 
@@ -614,6 +625,7 @@ main() {
       --domain) DOMAIN=${2:?--domain needs a value}; shift 2 ;;
       --port) PORT=${2:?--port needs a value}; shift 2 ;;
       --branch) BRANCH=${2:?--branch needs a value}; shift 2 ;;
+      --tag) DEPLOY_TAG=${2:?--tag needs a value}; shift 2 ;;
       --no-tls) NO_TLS=1; shift ;;
       --no-redirect) NO_REDIRECT=1; shift ;;
       --force-nginx) NGINX_FORCE=1; shift ;;
@@ -643,11 +655,32 @@ main() {
   sudo nginx -t || die "nginx -t fails on the existing config. Nothing was changed."
 
   # ── Build ──
-  as_owner git -C "$APP_DIR" fetch origin "$BRANCH"
-  as_owner git -C "$APP_DIR" checkout -B "$BRANCH" "origin/${BRANCH}"
-  as_owner git -C "$APP_DIR" reset --hard "origin/${BRANCH}"
+  # With --tag: fetch the tag, verify it is annotated, verify its commit
+  # sits on origin/${BRANCH}, check out exactly that commit, and refuse
+  # if HEAD is anything else. Without --tag: the old branch-HEAD path,
+  # with a warning — the provenance rule wants a tag.
   local commit
-  commit=$(as_owner git -C "$APP_DIR" rev-parse --short HEAD)
+  if [[ -n "$DEPLOY_TAG" ]]; then
+    as_owner git -C "$APP_DIR" fetch origin "$BRANCH" "refs/tags/${DEPLOY_TAG}:refs/tags/${DEPLOY_TAG}"
+    [[ "$(as_owner git -C "$APP_DIR" cat-file -t "refs/tags/${DEPLOY_TAG}")" == "tag" ]] \
+      || die "refs/tags/${DEPLOY_TAG} is not an annotated tag; refusing to deploy."
+    local tagged
+    tagged=$(as_owner git -C "$APP_DIR" rev-parse "refs/tags/${DEPLOY_TAG}^{commit}")
+    as_owner git -C "$APP_DIR" merge-base --is-ancestor "$tagged" "origin/${BRANCH}" \
+      || die "tag ${DEPLOY_TAG} (${tagged}) is not on origin/${BRANCH}; refusing to deploy."
+    as_owner git -C "$APP_DIR" checkout -q "$tagged"
+    as_owner git -C "$APP_DIR" reset --hard "$tagged"
+    commit=$(as_owner git -C "$APP_DIR" rev-parse HEAD)
+    [[ "$commit" == "$tagged" ]] \
+      || die "HEAD ${commit} != tagged commit ${tagged}; refusing to deploy."
+    printf 'Deploying tag %s at %s\n' "$DEPLOY_TAG" "$commit"
+  else
+    printf 'deploy.sh: WARNING — no --tag given; deploying untagged %s HEAD. Provenance rule (2026-11-29): a deploy ships an annotated deploy-EE tag on exo.\n' "$BRANCH" >&2
+    as_owner git -C "$APP_DIR" fetch origin "$BRANCH"
+    as_owner git -C "$APP_DIR" checkout -B "$BRANCH" "origin/${BRANCH}"
+    as_owner git -C "$APP_DIR" reset --hard "origin/${BRANCH}"
+    commit=$(as_owner git -C "$APP_DIR" rev-parse --short HEAD)
+  fi
   printf 'Building %s\n' "$commit"
   (cd "$APP_DIR" && as_owner cargo build --release --bin phext-edit)
   [[ -x "${APP_DIR}/target/release/phext-edit" ]] || die "release binary was not produced."
@@ -901,6 +934,9 @@ EOF
 
   printf '\nphext-edit deploy\n'
   printf '  commit:    %s\n' "$commit"
+  if [[ -n "$DEPLOY_TAG" ]]; then
+    printf '  tag:       %s\n' "$DEPLOY_TAG"
+  fi
   printf '  service:   %s (%s)\n' "$SERVICE" "$(systemctl is-active "$SERVICE")"
   printf '  listen:    127.0.0.1:%s\n' "$PORT"
   printf '  phexts:    %s\n' "$PHEXT_DIR"
