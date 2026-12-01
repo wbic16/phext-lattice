@@ -2272,6 +2272,7 @@ fn public_document(path: &str) -> Option<PublicDocument> {
         "/ascii-map.phext" => ("text/plain; charset=utf-8", ASCII_MAP),
         "/singular.html" => ("text/html; charset=utf-8", SINGULAR_HTML),
         "/phext-previewer.html" => ("text/html; charset=utf-8", PREVIEWER_HTML),
+        "/slop-blocker.html" => ("text/html; charset=utf-8", SLOP_BLOCKER_HTML),
         "/zeros" => ("text/html; charset=utf-8", ZERO_INDEX_HTML),
         "/heatmap" => ("text/html; charset=utf-8", HEATMAP_HTML),
         "/phext-tts.js" => ("text/javascript; charset=utf-8", PHEXT_TTS_JS),
@@ -9797,6 +9798,9 @@ with those files from a browser:</p>
   own device and read it scroll by scroll at its coordinates — step by dimension,
   jump to a coordinate, search the text, and see a map of the whole file. The file
   is parsed in your browser and never uploaded.</li>
+  <li><a href="slop-blocker.html">Slop Blocker</a>: build an opt-out kit
+  from checked tools, search the pre-ChatGPT web, and keep your own filter list — no
+  account, nothing leaves your browser. Part of the Alignment Support System.</li>
   <li><a href="submit">Upload a phext for review</a> (sign-in needed): offer a phext to
   this server's library. If an editor accepts it, the phext joins the library and the
   uploader becomes an editor too.</li>
@@ -10061,6 +10065,13 @@ const WAVEFRONT_EXPLORER_JSON: &str = include_str!("../../web/wavefront-explorer
 // no server route beyond this one.
 const PREVIEWER_HTML: &str = include_str!("../../web/phext-previewer.html");
 
+// The Slop Blocker page likewise lives as a file under web/ and is
+// compiled in: build an opt-out kit from checked tools, search the
+// pre-ChatGPT web, and keep your own filter list. It is a free public
+// utility of the Alignment Support System — no account, no tracking,
+// nothing leaves your browser, and no server route beyond this one.
+const SLOP_BLOCKER_HTML: &str = include_str!("../../web/slop-blocker.html");
+
 // The Zero Index likewise lives as a file under web/ and is compiled
 // in: every Product Hunt launch of Tuesday Nov 10, 2026 that still had
 // zero upvotes when the snapshot was taken (07:21 CST) — 1,636
@@ -10116,6 +10127,7 @@ const SITEMAP_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   <url><loc>https://edit.phext.io/scrollspace.html</loc></url>
   <url><loc>https://edit.phext.io/singular.html</loc></url>
   <url><loc>https://edit.phext.io/phext-previewer.html</loc></url>
+  <url><loc>https://edit.phext.io/slop-blocker.html</loc></url>
   <url><loc>https://edit.phext.io/submit</loc></url>
   <url><loc>https://edit.phext.io/claim</loc></url>
   <url><loc>https://edit.phext.io/explore</loc></url>
@@ -10746,6 +10758,7 @@ button.axon, button.nt-group, button.nt-scroll, button.hit { width: 100%; }
   <a class="bar-link" href="/explore" title="Every placement in the wavefront, explorable in nine dimensions">Explore the map</a>
   <a class="bar-link" href="/heatmap" title="Every scroll of a phext as a point of light — the text colours the nodes and the fabric; search rebuilds the view">Heat map</a>
   <a class="bar-link" href="/phext-previewer.html" title="Open a phext file from your own device and preview it scroll by scroll — no sign-in needed">Preview a phext</a>
+  <a class="bar-link" href="/slop-blocker.html" title="Build an opt-out kit from checked tools and search the pre-ChatGPT web — no sign-in needed">Slop Blocker</a>
   <span class="mcp-endpoint" title="Connect an MCP client (ChatGPT, Claude, Cursor, …) to this endpoint and approve the sign-in: it can then read and write scrolls here">MCP: <code>https://edit.phext.io/mcp</code></span>
   <!--phext-sponsor-->
   <span class="build-stamp" title="The build this server is running — name it in a bug report"><!--phext-build--></span>
@@ -10788,7 +10801,7 @@ button.axon, button.nt-group, button.nt-scroll, button.hit { width: 100%; }
     <p class="explain">Nine numbers name a scroll: library, shelf, series, collection, volume, book, chapter, section, scroll. The scroll is a page of lines and columns, which makes eleven. The file stays plain text.</p>
     <p class="hint">Sign in to save and edit your own files. The demo is a sample you can walk through; nothing in it is saved.</p>
     <p class="links"><a href="/about">About</a> · <a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a> · <a href="mailto:will+support@phext.io">Contact</a><br>
-      No sign-in needed: <a href="/up-goer-five.html">Up Goer Five</a> · <a href="/tts-demo.html">Coordinate TTS demo</a> · <a href="/learn-you-phext.html">Learn You Phext</a> · <a href="/ascii-map.html">The Map With Pages Behind It</a> · <a href="/scrollspace.html">Scrollspace</a> · <a href="/singular.html">Singular</a> · <a href="/phext-previewer.html">Phext Previewer</a> · <a href="/wiki/">Example wiki</a> · <a href="/zeros">The Zero Index</a> · <a href="/heatmap">Heat map</a><br>
+      No sign-in needed: <a href="/up-goer-five.html">Up Goer Five</a> · <a href="/tts-demo.html">Coordinate TTS demo</a> · <a href="/learn-you-phext.html">Learn You Phext</a> · <a href="/ascii-map.html">The Map With Pages Behind It</a> · <a href="/scrollspace.html">Scrollspace</a> · <a href="/singular.html">Singular</a> · <a href="/phext-previewer.html">Phext Previewer</a> · <a href="/slop-blocker.html">Slop Blocker</a> · <a href="/wiki/">Example wiki</a> · <a href="/zeros">The Zero Index</a> · <a href="/heatmap">Heat map</a><br>
       Have a phext of your own? <a href="/submit">Upload it for review</a> — if an editor accepts it, you become an editor too. Signing in with X makes you an editor at once.<br>
       Placed in the wavefront map? <a href="/claim">Claim your space</a> — a significant hosted space is already yours if your X account is in the map. Or <a href="/explore">explore the map</a> first. No ads, ever.<!--phext-sponsor--><br>
       Running build: <!--phext-build--></p>
@@ -12215,7 +12228,7 @@ mod public_route_tests {
         AppState, DemoCatalog, ABOUT_HTML, BACKGROUND_WEBP, BANNER_WEBP, BUILD_SLOT, BUILD_STAMP,
         CLAIM_HTML, EXPLORE_HTML, HEATMAP_HTML, INDEX_HTML,
         LEARN_YOU_PHEXT_HTML, NOT_FOUND_HTML, PREVIEWER_HTML, PRIVACY_HTML, ROBOTS_TXT, SHELL_CACHE,
-        SCROLLSPACE_HTML, SINGULAR_HTML, SITEMAP_XML, STATIC_CACHE, SUBMIT_HTML, TERMS_HTML, TTS_DEMO_HTML,
+        SCROLLSPACE_HTML, SINGULAR_HTML, SITEMAP_XML, SLOP_BLOCKER_HTML, STATIC_CACHE, SUBMIT_HTML, TERMS_HTML, TTS_DEMO_HTML,
         UP_GOER_FIVE_HTML, ZERO_INDEX_HTML, DEFAULT_COORD,
     };
     use phext_lattice::oauth::{Editors, Gate, Oauth};
@@ -12685,6 +12698,36 @@ mod public_route_tests {
         assert!(UP_GOER_FIVE_HTML.contains("href=\"/phext-previewer.html\""), "up goer five cross-link");
         assert!(TTS_DEMO_HTML.contains("href=\"/phext-previewer.html\""), "tts demo cross-link");
         assert!(LEARN_YOU_PHEXT_HTML.contains("href=\"/phext-previewer.html\""), "learn you phext cross-link");
+    }
+
+    #[test]
+    fn slop_blocker_page_is_public_and_linked() {
+        let gate = locked_gate();
+        let page = get(&gate, "/slop-blocker.html");
+        assert_eq!(page.status, 200);
+        assert!(page.content_type.contains("text/html"), "{}", page.content_type);
+        assert!(page.body.contains("Slop Blocker"), "{}", page.body);
+        // The kit is built on the visitor's device: the page carries the
+        // Alignment Support System promise — no account, no tracking,
+        // nothing leaves the browser.
+        assert!(page.body.contains("Alignment Support System"), "the Alignment Support System page");
+        assert!(page.body.contains("nothing leaves your browser"), "the no-tracking promise is stated");
+        assert_eq!(public_document("/slop-blocker.html").unwrap().body, SLOP_BLOCKER_HTML);
+
+        // Discoverability: the surfaces a visitor actually lands on link
+        // it — the editor shell (sign-in utilities row + status bar), the
+        // About page's utility list, and the sitemap.
+        assert!(INDEX_HTML.contains("href=\"/slop-blocker.html\""), "shell links");
+        assert!(INDEX_HTML.contains("class=\"bar-link\" href=\"/slop-blocker.html\""), "shell status bar link");
+        assert!(ABOUT_HTML.contains("href=\"slop-blocker.html\""), "about link");
+        assert!(SITEMAP_XML.contains("https://edit.phext.io/slop-blocker.html</loc>"), "sitemap entry");
+
+        // Cross-links: the sibling utility pages link to Slop Blocker,
+        // the way they cross-link each other.
+        assert!(UP_GOER_FIVE_HTML.contains("href=\"/slop-blocker.html\""), "up goer five cross-link");
+        assert!(TTS_DEMO_HTML.contains("href=\"/slop-blocker.html\""), "tts demo cross-link");
+        assert!(LEARN_YOU_PHEXT_HTML.contains("href=\"/slop-blocker.html\""), "learn you phext cross-link");
+        assert!(EXPLORE_HTML.contains("href=\"/slop-blocker.html\""), "explore cross-link");
     }
 
     #[test]
