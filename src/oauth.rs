@@ -174,7 +174,7 @@ pub struct Oauth {
     base: String,
     session_secret: String,
     /// Signs SSO assertions for every allowlisted audience (Mutable,
-    /// Exocortexia, Wishnode, Ravel, Qexo, Novafoxwiki, Enki, Console, Aura), and nothing else. Deliberately not the session
+    /// Exocortexia, Wishnode, Ravel, Qexo, Novafoxwiki, Enki, Console, Aura, Reboot), and nothing else. Deliberately not the session
     /// secret: each audience holds this key to verify assertions, and
     /// a leak over there must not mint edit sessions.
     sso_secret: String,
@@ -232,6 +232,12 @@ pub struct Oauth {
     /// origin to fall back to — an SSO redirect target is never
     /// guessed.
     sso_aura_target: String,
+    /// Where Reboot lives; assertions for that audience are
+    /// redirected to its callback. Empty until `PHEXT_SSO_REBOOT_URL`
+    /// is set: like Exocortexia it has no default, because there is
+    /// no established production origin to fall back to — an SSO
+    /// redirect target is never guessed.
+    sso_reboot_target: String,
     /// Whether the desktop audience (Phext Notepad) is armed:
     /// `PHEXT_SSO_DESKTOP=1`. A desktop app has no fixed origin to
     /// configure — its callback is a loopback listener it opens per
@@ -379,6 +385,7 @@ impl Oauth {
             &std::env::var("PHEXT_SSO_ENKI_URL").unwrap_or_default(),
             &std::env::var("PHEXT_SSO_CONSOLE_URL").unwrap_or_default(),
             &std::env::var("PHEXT_SSO_AURA_URL").unwrap_or_default(),
+            &std::env::var("PHEXT_SSO_REBOOT_URL").unwrap_or_default(),
             std::env::var("PHEXT_SSO_DESKTOP").unwrap_or_default().trim() == "1",
             &std::env::var("PHEXT_SSO_AGENT_EMISE_SECRET").unwrap_or_default(),
             &std::env::var("PHEXT_SSO_PROVIDER_URL").unwrap_or_default(),
@@ -408,6 +415,7 @@ impl Oauth {
             "https://enki.example",
             "https://console.example",
             "https://aura.example",
+            "https://reboot.example",
             true,
             "test-agent-emise-secret-for-tests-only",
             "",
@@ -417,7 +425,7 @@ impl Oauth {
     }
 
     pub fn closed() -> Self {
-        Self::from_parts("", "", false, "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", false, "", "", "", Arc::new(ScriptedSource))
+        Self::from_parts("", "", false, "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", false, "", "", "", Arc::new(ScriptedSource))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -441,6 +449,7 @@ impl Oauth {
         sso_enki_target: &str,
         sso_console_target: &str,
         sso_aura_target: &str,
+        sso_reboot_target: &str,
         sso_desktop: bool,
         sso_agent_emise_secret: &str,
         sso_consumer_provider: &str,
@@ -529,6 +538,15 @@ impl Oauth {
         } else {
             String::new()
         };
+        // Unset or invalid leaves Reboot unconfigured
+        // the same way (empty target, its endpoint 404s), for the
+        // same reason.
+        let sso_reboot_target = sso_reboot_target.trim().trim_end_matches('/').to_string();
+        let sso_reboot_target = if valid_base(&sso_reboot_target) {
+            sso_reboot_target
+        } else {
+            String::new()
+        };
         // The consumer half, for an instance that signs in through
         // phext.tech instead of holding provider keys of its own:
         // an unset provider means the production phext.tech (its
@@ -563,6 +581,7 @@ impl Oauth {
             sso_enki_target,
             sso_console_target,
             sso_aura_target,
+            sso_reboot_target,
             sso_desktop,
             sso_agent_emise_secret: sso_agent_emise_secret.trim().to_string(),
             sso_consumer_provider,
@@ -697,6 +716,9 @@ impl Oauth {
             }
             "aura" if !self.sso_aura_target.is_empty() => {
                 Some(&self.sso_aura_target)
+            }
+            "reboot" if !self.sso_reboot_target.is_empty() => {
+                Some(&self.sso_reboot_target)
             }
             _ => None,
         }
@@ -905,6 +927,7 @@ impl Oauth {
             "",
             "",
             "test-sso-secret-must-be-32-chars-minimum",
+            "",
             "",
             "",
             "",
@@ -3667,6 +3690,7 @@ mod tests {
             "",
             "",
             "",
+            "",
             false,
             "",
             "",
@@ -3747,6 +3771,7 @@ mod tests {
             "test-sso-secret-must-be-32-chars-minimum",
             "",
             "https://exocortexia.example",
+            "",
             "",
             "",
             "",
@@ -3843,6 +3868,7 @@ mod tests {
             "",
             "",
             "",
+            "",
             false,
             "",
             "",
@@ -3919,6 +3945,7 @@ mod tests {
             "x-client-id",
             "x-client-secret",
             "test-sso-secret-must-be-32-chars-minimum",
+            "",
             "",
             "",
             "",
@@ -4270,6 +4297,7 @@ mod tests {
             "",
             "",
             "",
+            "",
             false,
             "",
             "",
@@ -4361,6 +4389,7 @@ mod tests {
             "",
             "",
             "",
+            "",
             false,
             "",
             "",
@@ -4410,6 +4439,7 @@ mod tests {
             "x-client-id",
             "x-client-secret",
             "test-sso-secret-must-be-32-chars-minimum",
+            "",
             "",
             "",
             "",
@@ -4477,6 +4507,7 @@ mod tests {
             "",
             "",
             "",
+            "",
             false,
             "",
             "",
@@ -4535,6 +4566,7 @@ mod tests {
             "",
             "",
             "",
+            "",
             false,
             "",
             "",
@@ -4544,6 +4576,65 @@ mod tests {
         assert!(!oauth.sso_ready_for("aura"));
         let gate = Gate::new(oauth, Editors::parse(""));
         let reply = gate.route("GET", "/api/auth/sso/aura", &headers(&[])).unwrap();
+        assert_eq!(reply.status, 404);
+    }
+
+    #[test]
+    fn sso_reboot_mints_like_every_other_audience() {
+        let gate = gate("");
+        let session = scripted_session(&gate, "google", "/api/auth/sso/reboot");
+        let reply = gate
+            .route(
+                "GET",
+                "/api/auth/sso/reboot?return=/",
+                &headers(&[("cookie", &session)]),
+            )
+            .unwrap();
+        assert_eq!(reply.status, 302);
+        let location = header(&reply, "Location")[0];
+        let assertion = location
+            .strip_prefix("https://reboot.example/api/auth/callback?assertion=")
+            .unwrap();
+        let body = open_assertion("test-sso-secret-must-be-32-chars-minimum", assertion);
+        assert_eq!(body["aud"], "reboot");
+        assert_eq!(body["who"], "google:sub-1");
+        assert_eq!(body["ret"], "/");
+    }
+
+    #[test]
+    fn sso_reboot_is_404_until_configured() {
+        // Secret set, Reboot's target unset: the audience does
+        // not exist — the aura arm's shape, one audience later.
+        let oauth = Oauth::from_parts(
+            "http://127.0.0.1:8080",
+            "test-session-secret-must-be-32chars",
+            true,
+            "github-client-id",
+            "github-client-secret",
+            "google-client-id",
+            "google-client-secret",
+            "x-client-id",
+            "x-client-secret",
+            "test-sso-secret-must-be-32-chars-minimum",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            false,
+            "",
+            "",
+            "",
+            Arc::new(ScriptedSource),
+        );
+        assert!(!oauth.sso_ready_for("reboot"));
+        let gate = Gate::new(oauth, Editors::parse(""));
+        let reply = gate.route("GET", "/api/auth/sso/reboot", &headers(&[])).unwrap();
         assert_eq!(reply.status, 404);
     }
 
@@ -4562,6 +4653,7 @@ mod tests {
             "",
             "",
             "test-sso-secret-must-be-32-chars-minimum",
+            "",
             "",
             "",
             "",
@@ -4922,6 +5014,7 @@ mod tests {
             "https://wishnode.example",
             "",
             "https://qexo.example",
+            "",
             "",
             "",
             "",
