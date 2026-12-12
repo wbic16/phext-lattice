@@ -12172,7 +12172,21 @@ $('try-demo').addEventListener('click', (e) => {
     await loadSession();
     if (wantDemo) { await startDemo(); return; }
     const signedIn = session && (session.editor || !session.locked);
-    if (signedIn) { await bootEditor(); return; }
+    if (signedIn) {
+      // A ?next= handoff to an auth endpoint (an SSO audience's
+      // handoff, the MCP authorize request) outranks the editor
+      // boot: an editor who arrived to complete one leaves by
+      // it at once. Booting the editor here dropped the
+      // handoff -- the audience on the other end never saw its
+      // assertion, and sign-in there could never complete.
+      const handoffFirst = new URLSearchParams(location.search).get('next');
+      if (nextOk(handoffFirst) && handoffFirst.startsWith('/api/auth/')) {
+        location.replace(handoffFirst);
+        return;
+      }
+      await bootEditor();
+      return;
+    }
     // A ?next= handoff (Mutable SSO, the MCP authorize redirect)
     // arrived here in order to sign in: the auth screen is that
     // flow's destination, not an obstacle, so it stays up for it.
