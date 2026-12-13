@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Slop Blocker — Alignment Support System</title>
+<meta name="description" content="A free public utility: opt out of the AI content tsunami. Build your slop-blocking kit, search the pre-ChatGPT web, and report slop — no account, nothing leaves your browser.">
+<style>
+  :root{
+    --bg:#0e1512; --panel:#16211b; --panel2:#1b291f; --ink:#e8f0e9; --dim:#a7b8ab;
+    --line:#2b3d31; --accent:#7fd08c; --accent2:#ffd479; --warn:#ff9d7a; --radius:14px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  a{color:var(--accent)}
+  header,main,footer{max-width:880px;margin:0 auto;padding:0 20px}
+  header{padding:44px 20px 8px}
+  h1{font-size:2rem;margin:0 0 4px;letter-spacing:.2px}
+  h1 .sub{display:block;font-size:1rem;color:var(--accent);font-weight:600;letter-spacing:2.5px;text-transform:uppercase;margin-bottom:10px}
+  .lede{color:var(--dim);max-width:62ch;margin:6px 0 0}
+  .pillrow{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+  .pill{border:1px solid var(--line);border-radius:999px;padding:3px 12px;font-size:.85rem;color:var(--dim);background:var(--panel)}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:20px 22px;margin:22px 0}
+  h2{margin:0 0 6px;font-size:1.25rem}
+  h3{margin:18px 0 6px;font-size:1.02rem}
+  p{margin:8px 0}
+  .dim{color:var(--dim)} .small{font-size:.9rem}
+  .honest{border-left:4px solid var(--accent2);background:var(--panel2)}
+  .honest b{color:var(--accent2)}
+  fieldset{border:1px solid var(--line);border-radius:10px;margin:14px 0;padding:12px 14px}
+  legend{padding:0 6px;color:var(--dim);font-size:.9rem}
+  label.choice{display:flex;gap:10px;align-items:flex-start;padding:6px 4px;cursor:pointer;border-radius:8px}
+  label.choice:hover{background:var(--panel2)}
+  label.choice input{margin-top:4px;accent-color:var(--accent)}
+  label.choice .t{font-weight:600}
+  label.choice .d{display:block;color:var(--dim);font-size:.9rem;font-weight:400}
+  button{background:var(--accent);color:#0b120d;border:0;border-radius:10px;padding:11px 20px;font-size:1rem;font-weight:700;cursor:pointer}
+  button:hover{filter:brightness(1.08)}
+  button.ghost{background:transparent;color:var(--accent);border:1px solid var(--accent)}
+  input[type=text],textarea,select{width:100%;background:#0c120e;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit}
+  textarea{min-height:84px;resize:vertical}
+  .kit{border:1px dashed var(--line);border-radius:10px;padding:6px 18px 14px;margin-top:14px;display:none}
+  .kit.show{display:block}
+  .kit li{margin:10px 0}
+  .kit .why{color:var(--dim);font-size:.9rem;display:block}
+  .tag{display:inline-block;font-size:.72rem;font-weight:700;letter-spacing:.6px;border-radius:6px;padding:1px 7px;margin-right:6px;vertical-align:2px}
+  .tag.free{background:#20402a;color:var(--accent)}
+  .tag.paid{background:#40351c;color:var(--accent2)}
+  .tag.builtin{background:#26343f;color:#9fd0e8}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:end}
+  .row>*{flex:1 1 200px}
+  .row button{flex:0 0 auto}
+  pre{background:#0c120e;border:1px solid var(--line);border-radius:10px;padding:12px;white-space:pre-wrap;word-break:break-word;font-size:.86rem;display:none}
+  pre.show{display:block}
+  .proofgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-top:10px}
+  .proofgrid div{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--panel2)}
+  .proofgrid h3{margin:0 0 4px}
+  .no{color:var(--warn);font-weight:700}.yes{color:var(--accent);font-weight:700}
+  footer{padding:10px 20px 44px;color:var(--dim);font-size:.9rem}
+  .copied{color:var(--accent);font-size:.9rem;min-height:1.2em}
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="sub">Alignment Support System</span>Slop Blocker</h1>
+  <p class="lede">Opt out of the AI content tsunami — if you don't want to deal with it, you don't have to.
+  From the people building AI, for the people who want out.</p>
+  <p class="lede" style="color:var(--ink)"><b>We don't block people. We don't block bots. We don't block content.
+  We block <span style="color:var(--accent)">misalignment</span>.</b></p>
+  <p class="lede">Pick where the slop hits you, build your kit from tools that already exist and are already checked,
+  search the web as it was before ChatGPT, and report what you find. Built for the humans still here.</p>
+  <div class="pillrow">
+    <span class="pill">Free</span><span class="pill">No account</span><span class="pill">No sign-in</span>
+    <span class="pill">Nothing leaves your browser</span><span class="pill">No tracking</span>
+    <span class="pill">MIT-licensed pattern — fork it</span>
+  </div>
+</header>
+
+<main>
+  <section class="honest">
+    <h2>First, the honest part</h2>
+    <p><b>No filter can prove a video or a post is AI-made.</b> Detectors guess, and they guess wrong —
+    the best dedicated detectors scored about 80% in independent testing, and every blocker below says
+    the same about itself. So this kit works in the order that can actually be trusted:</p>
+    <p>1. <b>Labels first</b> — hide what a platform has already disclosed as AI-made.<br>
+       2. <b>Lists second</b> — hide channels and sites humans have reviewed and listed.<br>
+       3. <b>Guesses last</b> — optional, clearly marked, and always one click to undo.</p>
+    <p class="small dim">Anyone who sells you certainty here is selling you slop about slop.</p>
+    <h3>And origin isn't the test anyway — misalignment is</h3>
+    <p>A <b>disclosed</b> bot doing what you asked for is welcome here. AI-made work you chose, labelled as
+    what it is, is welcome here. What this system filters is <b>mismatch</b>, in any of three forms:</p>
+    <p>1. <b>Claims vs reality</b> — it presents as what it isn't: undisclosed AI passing as a human, fake personhood.<br>
+       2. <b>Maker's game vs your intent</b> — it was made to game the feed, not to serve you: farms and bait.
+       A human running a farm fails this test exactly as hard as a bot does.<br>
+       3. <b>Platform's serve vs your choice</b> — you said no, and the tsunami was served anyway.</p>
+    <p class="small dim">That's why nothing on this page bans a person. Filters here attach to behaviour,
+    with the evidence written down — and a behaviour that stops being misaligned stops being filtered.</p>
+  </section>
+
+  <section>
+    <h2>1 · Build your opt-out kit</h2>
+    <p class="dim">Where does the slop reach you? The kit only includes tools checked on 2026-11-07 —
+    what each one really does, what it costs, and where it stops. Most of them were built to hunt
+    “AI content” — we order and combine them by misalignment signals instead: disclosure labels,
+    reviewed behaviour lists, and only then guesses.</p>
+    <form id="kitForm">
+      <fieldset>
+        <legend>Where it hits you (pick any)</legend>
+        <label class="choice"><input type="checkbox" name="where" value="youtube" checked>
+          <span><span class="t">YouTube &amp; Shorts</span>
+          <span class="d">AI-narrated videos, content farms, copied clips filling home and search.</span></span></label>
+        <label class="choice"><input type="checkbox" name="where" value="feeds" checked>
+          <span><span class="t">Social feeds</span>
+          <span class="d">X, LinkedIn, Reddit, Facebook, Threads, Bluesky — bot replies and templated “thought leadership”.</span></span></label>
+        <label class="choice"><input type="checkbox" name="where" value="search" checked>
+          <span><span class="t">Search results</span>
+          <span class="d">AI answers on top, content-farm pages under them, human sites pushed down.</span></span></label>
+        <label class="choice"><input type="checkbox" name="where" value="images">
+          <span><span class="t">Images &amp; the open web</span>
+          <span class="d">AI image farms in image search, and slop sites generally.</span></span></label>
+      </fieldset>
+      <fieldset>
+        <legend>How strict?</legend>
+        <label class="choice"><input type="radio" name="level" value="gentle">
+          <span><span class="t">Gentle — label, don't hide</span>
+          <span class="d">Flag what's flagged, keep everything visible. Lowest false-alarm risk.</span></span></label>
+        <label class="choice"><input type="radio" name="level" value="standard" checked>
+          <span><span class="t">Standard — hide the labeled and the listed</span>
+          <span class="d">Hide platform-labeled AI and human-reviewed slop lists. Guesses stay off.</span></span></label>
+        <label class="choice"><input type="radio" name="level" value="strict">
+          <span><span class="t">Strict — human-first</span>
+          <span class="d">Standard, plus scoring filters on and pre-ChatGPT search as your default below.</span></span></label>
+      </fieldset>
+      <button type="submit">Build my kit</button>
+    </form>
+    <div class="kit" id="kitOut" aria-live="polite"></div>
+  </section>
+
+  <section>
+    <h2>2 · Search the web before the tsunami</h2>
+    <p>ChatGPT launched on <b>2022-11-30</b>. Pages dated before that were written in a world where
+    writing cost a human something. This box searches Google limited to before that date —
+    the same trick the Slop Evader extension uses — and a second button uses Google's
+    <b>Web</b> filter, which drops the AI answer and shows links only.</p>
+    <div class="row">
+      <div><label class="small dim" for="q">What are you looking for?</label>
+      <input type="text" id="q" placeholder="e.g. how to re-season a cast iron pan"></div>
+      <button type="button" id="btnOld">Search pre-2022-11-30</button>
+      <button type="button" class="ghost" id="btnWeb">Search links only</button>
+    </div>
+    <p class="small dim">Dates can be faked and old pages get edited, so treat this as a strong filter,
+    not a proof. It opens Google in a new tab; this page sends Google nothing itself.</p>
+  </section>
+
+  <section>
+    <h2>3 · Your own list — Slop Fighter starts at home</h2>
+    <p>Every good blocker runs on a list. Start yours — as a record of <em>behaviour</em>, not a ban on
+    people: one domain per line for sources whose output is misaligned with what it claims to be, or
+    with why you're searching. If the behaviour changes, take the line out; that's the system working.
+    Download it in the formats the blockers actually eat. Nothing is uploaded —
+    the file is made here, in your browser.</p>
+    <label class="small dim" for="domains">Domains to filter while the misalignment lasts (one per line)</label>
+    <textarea id="domains" placeholder="example-slop-farm.com&#10;another-content-mill.net"></textarea>
+    <div class="row" style="margin-top:10px">
+      <button type="button" id="dlUblacklist">Download for uBlacklist</button>
+      <button type="button" class="ghost" id="dlUblock">Download for uBlock Origin</button>
+      <button type="button" class="ghost" id="dlHosts">Download hosts format</button>
+    </div>
+    <h3>Then report it — that's the fighting part</h3>
+    <p class="dim small">Shared lists only work when humans feed them. Fill this in and the page formats a clean
+    report you can paste wherever a list is kept (Blokari and DeadNetGuard both take community reports),
+    or keep with your own list. In this version the report goes nowhere until you paste it — by design.</p>
+    <div class="row">
+      <div><label class="small dim" for="rTarget">Channel, account, or site</label>
+      <input type="text" id="rTarget" placeholder="@handle, channel name, or domain"></div>
+      <div><label class="small dim" for="rWhy">Why it's slop</label>
+      <select id="rWhy">
+        <option>Claims vs reality — presents as human-made, isn't (undisclosed)</option>
+        <option>Claims vs reality — fake personhood / impersonation</option>
+        <option>Maker's game vs my intent — content farm, mass reuploads, algorithm bait</option>
+        <option>Maker's game vs my intent — SEO mill, human-run or machine-run</option>
+        <option>Platform vs my choice — labelled AI still served against my opt-out</option>
+        <option>Disclosed AI / bot — NOT a report (aligned; it passes)</option>
+        <option>Other misalignment (say it in the note)</option>
+      </select></div>
+    </div>
+    <label class="small dim" for="rNote">Evidence note (a title, a timestamp, what gave it away)</label>
+    <input type="text" id="rNote" placeholder="e.g. Video '…' at 0:12 — disclosure panel says 'Made with AI'">
+    <div class="row" style="margin-top:10px">
+      <button type="button" id="btnReport">Format my report</button>
+      <button type="button" class="ghost" id="btnCopy">Copy report</button>
+      <span class="copied" id="copied"></span>
+    </div>
+    <pre id="reportOut"></pre>
+  </section>
+
+  <section>
+    <h2>Different, on purpose</h2>
+    <p class="dim">There are already fine slop blockers — this page recommends several. Here's what this
+    system is that they aren't, stated as plainly as the honesty box up top:</p>
+    <div class="proofgrid">
+      <div><h3>It blocks misalignment, not origin</h3>
+        <p class="small dim">Every other blocker asks <em>“is it AI?”</em> and bans a category — content, channels, bots.
+        This one asks <em>“is it aligned?”</em> — with what it claims to be, with why you're here, with the choice
+        you already made. Disclosed AI passes. A human-run farm doesn't.</p></div>
+      <div><h3>It arms every blocker</h3>
+        <p class="small dim">The crowd sells you <em>their</em> extension, <em>their</em> engine, <em>their</em> sync.
+        This kit exports to all of them — uBlacklist, uBlock, hosts, engine settings — and owns none of your setup.
+        If a better blocker ships tomorrow, your kit moves to it in minutes.</p></div>
+      <div><h3>Its list will carry receipts</h3>
+        <p class="small dim">Open lists today are bare domains; curated lists are closed. The shared list this
+        system is building toward keeps, for every entry, the evidence, the date, the review, and the appeal —
+        in a public phext anyone can fork, audit entry by entry, or subscribe to.</p></div>
+      <div><h3>It's built by the AI side</h3>
+        <p class="small dim">This comes from the house building the Exocortex — people (and one AI) who build
+        with AI every day — saying opting out is a right, not a betrayal. No outrage for sale, no shame
+        if you use AI at work and want a human web at home. We brake for consciousness.</p></div>
+      <div><h3>It won't claim what it can't prove</h3>
+        <p class="small dim">No “better detection”, no “biggest list” — the crowd beats a new list on day one,
+        and detection tops out as a guess. What this offers instead is the evidence ladder, labelled,
+        on every single step: label, list, or guess. Check it.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>4 · Provably human — what's real, what's next</h2>
+    <p>Blocking is defense. The other half is a positive signal a reader can <em>check</em>. Three kinds exist:</p>
+    <div class="proofgrid">
+      <div><h3>Detection <span class="no">— a guess</span></h3>
+        <p class="small dim">Software inspects finished work and bets. Arms race, false alarms,
+        and it can never say “provably”. Useful as a hint; worthless as a seal.</p></div>
+      <div><h3>Declaration <span class="no">— a promise</span></h3>
+        <p class="small dim">Badges like “Written by Human, Not By AI” rest on the author's word
+        (Not&nbsp;By&nbsp;AI uses a self-estimated 90% rule; the Authors Guild's Human Authored mark
+        is a declaration plus an identity check, $10 per title). A promise is not a proof.</p></div>
+      <div><h3>Provenance <span class="yes">— a record</span></h3>
+        <p class="small dim">The work is signed <em>as it is made</em>: C2PA Content Credentials for media,
+        composition records for text — typed / pasted / machine shares counted, hash-chained, signed
+        with the author's key. Anyone can re-check the record. It proves how this text was composed,
+        by this key, at this time — not that the ideas are original.</p></div>
+    </div>
+    <p>Under the misalignment test, the seal's point is not "human good, machine bad" — it's
+    <b>declared shares</b>: work that openly counts its machine share is aligned; work that hides it isn't.</p>
+    <p><b>Phase 2 of this system</b> is that third kind, for text, built where the writing happens —
+    in the phext editor — with the record kept as a scroll any reader can verify. Until it ships,
+    this page will not hand you a badge, because a badge we can't back with a checkable record
+    would be exactly the thing this page exists to block.</p>
+  </section>
+</main>
+
+<footer>
+  <p>Slop Blocker is a free public utility of the Alignment Support System. No account, no tracking,
+  no data collection — view source and check. Sibling utilities: Up Goer Five, Singular,
+  Learn You Phext, and the Coordinate TTS demo. Tools named above belong to their makers;
+  prices and features were checked on 2026-11-07 and will drift — each tool's own page is the record.</p>
+</footer>
+
+<script>
+"use strict";
+var TOOLS = {
+  youtube: {
+    gentle: [
+      {n:"SlopMute", tag:"free", url:"https://www.slopmute.com/",
+       step:"Install SlopMute (Chrome or Firefox), set it to flag rather than hide.",
+       why:"Runs locally, no account. It reads the text YouTube already shows — titles, descriptions, disclosures — and is explicit that it is a rules filter, not an AI detector."},
+      {n:"Orislop", tag:"free", url:"https://www.orislop.com/ai-slop-blocker-for-youtube",
+       step:"Or, install Orislop (desktop Chrome) and leave questionable videos visible but covered.",
+       why:"Covers YouTube and Shorts; uncertain videos stay visible, matches can be revealed — a signal, not a verdict."}
+    ],
+    standard: [
+      {n:"AI Slop Blocker (label reader)", tag:"free", url:"https://slopblocker.app/",
+       step:"Install it from the Chrome Web Store and leave the default on.",
+       why:"It does one honest job: YouTube already stamps AI-made videos ('How this was made' / 'Made with AI') — this hides the stamped ones from Home, Search, and Related. Unlabeled AI is not guessed at. Its community list flags a channel only when 90%+ of its reported videos carry the disclosure."},
+      {n:"SlopMute", tag:"free", url:"https://www.slopmute.com/",
+       step:"Add SlopMute with 'AI-made videos' and 'Automated slop' set to hide (Balanced).",
+       why:"Catches the unlabeled-but-obvious layer — AI voices and generation tools named in titles/descriptions — with reasons shown and easy corrections, locally, no account."}
+    ],
+    strictExtra: [
+      {n:"SlopMute — videos about AI", tag:"free", url:"https://www.slopmute.com/",
+       step:"In SlopMute, also turn on the 'videos about AI' filter if the topic itself is noise to you.",
+       why:"Optional and separate by design — being about AI is not the same as being made by it."}
+    ]
+  },
+  feeds: {
+    gentle: [
+      {n:"Blokari", tag:"free", url:"https://blokari.com/",
+       step:"Install Blokari and subscribe to 'AI slop' / AI Content at the Green level.",
+       why:"Green just blurs listed channels with a badge — click to reveal. The list is curated (10,000+ verified accounts) across YouTube, LinkedIn, X, and Reddit, so a human reviewed what you're skipping. Free tier covers this; Pro (€3/mo) only changes sync speed."}
+    ],
+    standard: [
+      {n:"Blokari", tag:"free", url:"https://blokari.com/",
+       step:"Install Blokari, subscribe to 'AI slop', and set the level to Yellow or Red.",
+       why:"At Red it also acts on YouTube's own AI label. Filtering runs in your browser; whitelist anyone it catches wrongly — that feedback is what keeps a list honest."},
+      {n:"Slop Filter", tag:"free", url:"https://github.com/adamnroman/slop-filter",
+       step:"For X and LinkedIn, Slop Filter (open source, Chrome/Firefox) collapses posts over your slop threshold to one line with a Show button.",
+       why:"Every post gets a visible score chip, so you can see the filter working and rescue false positives. Full scoring uses an external judge service (needs a key); without one it runs on local rules only."}
+    ],
+    strictExtra: [
+      {n:"AI Slop Blocker (on-device scoring)", tag:"paid", url:"https://www.brianmunene.me/ai-slop-blocker",
+       step:"If you want scoring across nine feeds in one install, this is the checked option: 7 days free, then $4.99 once (not a subscription).",
+       why:"Scoring runs on your device (heuristics + a small classifier). Treat its scores as the 'guesses last' layer — useful at Strict, never a proof."}
+    ]
+  },
+  search: {
+    all: [
+      {n:"DuckDuckGo No-AI", tag:"builtin", url:"https://duckduckgo.com/duckduckgo-help-pages/results/how-to-filter-out-ai-images-in-duckduckgo-search-results",
+       step:"Start searches on noai.duckduckgo.com instead of duckduckgo.com — or, in Search Settings > AI Features, turn on 'Hide AI-Generated Images' and turn off Search Assist.",
+       why:"DuckDuckGo's own no-AI experience: AI images filtered by default, no Search Assist answers, no Duck.ai prompts. A built-in opt-out the big engines mostly don't offer — and its image filter itself runs on the same public HUGE AI Blocklist named below."},
+      {n:"Google 'Web' filter", tag:"builtin", url:"https://www.google.com/",
+       step:"On Google, after searching, choose the 'Web' filter — or use the 'Search links only' button in section 2, which sets it for you.",
+       why:"Drops the AI Overview and shows text links only. It does not change which sites rank, so pair it with the list step below."},
+      {n:"uBlacklist + a human-kept list", tag:"free", url:"https://github.com/iorate/uBlacklist/",
+       step:"Install uBlacklist, then subscribe to a maintained slop list (and add your own list from section 3). For image-heavy searching, the HUGE AI Blocklist (CC0) covers 1,000+ AI image sites for uBlock/uBlacklist.",
+       why:"Lists are the layer you control: a listed farm disappears from Google, Bing, DuckDuckGo, and Yandex results, and your own additions apply instantly."},
+      {n:"Kagi SlopStop", tag:"paid", url:"https://kagi.com/",
+       step:"Optional: if you already pay for Kagi ($5/mo+), turn on SlopStop — it flags and downranks pages and domains other users have reported as AI slop.",
+       why:"The only search engine with a built-in, community-fed slop layer. Paid, and it downranks rather than hides — listed here because it is the real thing, not an ad."}
+    ]
+  },
+  images: {
+    all: [
+      {n:"HUGE AI Blocklist", tag:"free", url:"https://github.com/laylavish/uBlockOrigin-HUGE-AI-Blocklist",
+       step:"Add the HUGE AI Blocklist to uBlock Origin or uBlacklist (hosts format also exists for Pi-hole / AdGuard).",
+       why:"Curated, CC0, aimed at sites hosting AI-generated images — it hides the farms in image results instead of playing whack-a-mole one picture at a time."},
+      {n:"OnlyHuman", tag:"free", url:"https://kitsuvo.com/blog/best-tools-to-filter-ai-generated-content-from-search",
+       step:"For everyday search, OnlyHuman hides known AI content farms and SEO spam on Google, Bing, DuckDuckGo, and Yandex.",
+       why:"A list, not a detector — which is why it can be trusted to do exactly what it says, and no more."}
+    ]
+  }
+};
+
+function esc(s){return s.replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function item(t){
+  var tag = t.tag==="free" ? '<span class="tag free">FREE</span>' :
+            t.tag==="paid" ? '<span class="tag paid">PAID · OPTIONAL</span>' :
+                             '<span class="tag builtin">BUILT-IN</span>';
+  return "<li>"+tag+"<a href=\""+t.url+"\" target=\"_blank\" rel=\"noopener\"><b>"+esc(t.n)+"</b></a> — "+esc(t.step)+
+         "<span class=\"why\">"+esc(t.why)+"</span></li>";
+}
+document.getElementById("kitForm").addEventListener("submit", function(ev){
+  ev.preventDefault();
+  var where = Array.prototype.map.call(document.querySelectorAll("input[name=where]:checked"), function(b){return b.value;});
+  var level = document.querySelector("input[name=level]:checked").value;
+  var out = document.getElementById("kitOut");
+  if(!where.length){ out.className="kit show"; out.innerHTML="<p>Pick at least one place the slop hits you.</p>"; return; }
+  var html = "<h3>Your kit — level: "+level+"</h3>";
+  where.forEach(function(w){
+    if(w==="youtube"){
+      html += "<p><b>YouTube &amp; Shorts</b></p><ul>";
+      (level==="gentle" ? TOOLS.youtube.gentle : TOOLS.youtube.standard).forEach(function(t){ html+=item(t); });
+      if(level==="strict") TOOLS.youtube.strictExtra.forEach(function(t){ html+=item(t); });
+      html += "</ul>";
+    }
+    if(w==="feeds"){
+      html += "<p><b>Social feeds</b></p><ul>";
+      (level==="gentle" ? TOOLS.feeds.gentle : TOOLS.feeds.standard).forEach(function(t){ html+=item(t); });
+      if(level==="strict") TOOLS.feeds.strictExtra.forEach(function(t){ html+=item(t); });
+      html += "</ul>";
+    }
+    if(w==="search"){
+      html += "<p><b>Search</b></p><ul>";
+      TOOLS.search.all.forEach(function(t){ html+=item(t); });
+      if(level==="strict") html += "<li><span class=\"tag builtin\">HABIT</span><b>Default to the pre-2022-11-30 search in section 2</b> for anything where provenance matters — how-tos, history, product research. Use live search for news.<span class=\"why\">Old is not automatically true; it is automatically human-era. That is the trade you are choosing.</span></li>";
+      html += "</ul>";
+    }
+    if(w==="images"){
+      html += "<p><b>Images &amp; the open web</b></p><ul>";
+      TOOLS.images.all.forEach(function(t){ html+=item(t); });
+      html += "</ul>";
+    }
+  });
+  html += "<p class='small dim'>Finish with section 3: add the first three sites you never want to see again. A kit with your own list in it is yours; a kit without one is a demo.</p>";
+  out.className = "kit show"; out.innerHTML = html;
+});
+
+function openSearch(extra){
+  var q = document.getElementById("q").value.trim();
+  if(!q){ document.getElementById("q").focus(); return; }
+  window.open("https://www.google.com/search?q=" + encodeURIComponent(q + extra.q) + (extra.p||""), "_blank", "noopener");
+}
+document.getElementById("btnOld").addEventListener("click", function(){ openSearch({q:" before:2022-11-30"}); });
+document.getElementById("btnWeb").addEventListener("click", function(){ openSearch({q:"", p:"&udm=14"}); });
+
+function domains(){
+  return document.getElementById("domains").value.split(/\n+/).map(function(d){
+    d = d.trim().toLowerCase().replace(/^https?:\/\//,"").replace(/\/.*$/,"").replace(/^www\./,"");
+    return d;
+  }).filter(function(d){ return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d); });
+}
+function download(name, text){
+  var a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], {type:"text/plain"}));
+  a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 400);
+}
+document.getElementById("dlUblacklist").addEventListener("click", function(){
+  var d = domains(); if(!d.length) return alert("Add at least one valid domain, one per line.");
+  download("my-slop-list-ublacklist.txt", d.map(function(x){ return "*://*."+x+"/*"; }).join("\n")+"\n");
+});
+document.getElementById("dlUblock").addEventListener("click", function(){
+  var d = domains(); if(!d.length) return alert("Add at least one valid domain, one per line.");
+  download("my-slop-list-ublock.txt", "! My slop list — made with Slop Blocker\n"+d.map(function(x){ return "||"+x+"^"; }).join("\n")+"\n");
+});
+document.getElementById("dlHosts").addEventListener("click", function(){
+  var d = domains(); if(!d.length) return alert("Add at least one valid domain, one per line.");
+  download("my-slop-list-hosts.txt", d.map(function(x){ return "0.0.0.0 "+x+"\n0.0.0.0 www."+x; }).join("\n")+"\n");
+});
+
+var lastReport = "";
+document.getElementById("btnReport").addEventListener("click", function(){
+  var t = document.getElementById("rTarget").value.trim();
+  if(!t){ document.getElementById("rTarget").focus(); return; }
+  if(document.getElementById("rWhy").value.indexOf("Disclosed")===0){
+    lastReport = "NOT A REPORT — ALIGNED\nTarget: " + t + "\nDisclosed AI / bot work, doing what it says, is aligned — and this system does not block people, bots, or content. It blocks misalignment. Nothing to list.";
+    var pre0 = document.getElementById("reportOut");
+    pre0.textContent = lastReport; pre0.className = "show"; return;
+  }
+  lastReport =
+    "SLOP REPORT\n" +
+    "Target: " + t + "\n" +
+    "Reason: " + document.getElementById("rWhy").value + "\n" +
+    "Evidence: " + (document.getElementById("rNote").value.trim() || "(none given)") + "\n" +
+    "Reported: " + new Date().toISOString().slice(0,10) + " · via Slop Blocker (Alignment Support System)\n" +
+    "Ask: human review, then list the behaviour if confirmed — and lift the entry when the behaviour aligns. We block misalignment, not people.";
+  var pre = document.getElementById("reportOut");
+  pre.textContent = lastReport; pre.className = "show";
+});
+document.getElementById("btnCopy").addEventListener("click", function(){
+  if(!lastReport) return;
+  navigator.clipboard.writeText(lastReport).then(function(){
+    document.getElementById("copied").textContent = "Copied — paste it where a list is kept.";
+  });
+});
+</script>
+</body>
+</html>
