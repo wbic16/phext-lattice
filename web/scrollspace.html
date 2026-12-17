@@ -277,6 +277,18 @@
    (address-true triple placement, Descent movement layout, MATH block
    lifted intact); only the data layer changed. */
 function parseCoord(s){ const p=String(s).replace(/\//g,".").split(".").map(Number); return p.length===9&&p.every(n=>Number.isFinite(n))?p:null; }
+/* normCoord: any address string -> the canonical full 9D string, or
+   null when the string is not an address at all. Short forms arrive
+   from older servers and other phext tooling (a 6D "1.1.2/1.1.1"
+   beside full 9D strings in the same list); phext's own rule is
+   that unaddressed higher dimensions sit at 1, the origin — so a
+   short form is right-aligned and the high end is padded with 1s.
+   Matching and display everywhere downstream use this form only:
+   a short string and its full form are the SAME address. */
+function normCoord(s){ const p=String(s).replace(/\//g,".").split(".").map(Number);
+  if(!p.length||p.length>9||!p.every(n=>Number.isFinite(n))) return null;
+  while(p.length<9) p.unshift(1);
+  return fmt(p); }
 function fmt(c){return c.slice(0,3).join(".")+"/"+c.slice(3,6).join(".")+"/"+c.slice(6,9).join(".");}
 function suffixOf(coord){ const c=parseCoord(coord); return c?c.slice(6,9).join("."):""; }
 function macroOf(coord){ const c=parseCoord(coord); return c?c.slice(0,3).join("."):""; }
@@ -288,7 +300,7 @@ let AUTH_DEAD=false;
 async function apiJson(url){
   const r=await fetch(url,{headers:{Accept:"application/json"}});
   if(r.status===401){ authBlocked(); throw new Error("sign-in required"); }
-  if(!r.ok) throw new Error("HTTP "+r.status);
+  if(!r.ok){ const err=new Error("HTTP "+r.status); err.status=r.status; throw err; }
   return r.json();
 }
 function authBlocked(){ if(AUTH_DEAD) return; AUTH_DEAD=true; showAuthPanel(); }
@@ -343,15 +355,15 @@ async function fetchMacros(g){ const j=await apiJson(tocUrl(g.name,"mode=childre
 async function fetchMesos(g,macro){ const j=await apiJson(tocUrl(g.name,"mode=children&step=3&at="+encodeURIComponent(macro)));
   g.mesos.set(macro,new Map(j.children.map(c=>[c.value.join("."),{scrolls:c.scrolls,bytes:c.bytes}]))); }
 async function fetchMicros(g,macro,meso){ const j=await apiJson(tocUrl(g.name,"mode=scrolls&at="+encodeURIComponent(macro+"/"+meso)));
-  g.micros.set(macro+"/"+meso, j.scrolls.map(e=>({coord:e.coord,bytes:e.bytes,suffix:suffixOf(e.coord)}))); }
+  g.micros.set(macro+"/"+meso, j.scrolls.map(e=>({coord:normCoord(e.coord),bytes:e.bytes})).filter(e=>e.coord).map(e=>({coord:e.coord,bytes:e.bytes,suffix:suffixOf(e.coord)}))); }
 async function fetchScrollList(g){ const j=await apiJson(tocUrl(g.name,"mode=scrolls"));
-  g.scrollsAll=j.scrolls; indexPhext(g); }
+  g.scrollsAll=j.scrolls.map(e=>({coord:normCoord(e.coord),bytes:e.bytes})).filter(e=>e.coord); indexPhext(g); }
 const bodyCache=new Map();
 async function fetchBody(name,coord){
   const key=name+"|"+coord;
   if(bodyCache.has(key)) return bodyCache.get(key);
   const j=await apiJson("/api/scroll?name="+encodeURIComponent(stemOf(name))+"&coord="+encodeURIComponent(coord));
-  if(!j.ok) throw new Error(j.message||"no such scroll");
+  if(!j.ok){ const err=new Error(j.message||"no such scroll"); err.notFound=true; throw err; }
   const rec={text:j.text,title:titleOf(j.text)};
   bodyCache.set(key,rec); return rec;
 }
@@ -454,7 +466,7 @@ const coordFiles=new Map(), prefix6Files=new Map(), prefix3Files=new Map(), suff
 const pairCount=new Map(); let galAdj=new Map(), LINKS_DRAW=[];
 function indexPhext(g){
   const seen=new Set();
-  for(const e of g.scrollsAll){ const coord=e.coord, seg=coord.split("/");
+  for(const e of g.scrollsAll){ const coord=normCoord(e.coord); if(!coord) continue; const seg=coord.split("/");
     let a=coordFiles.get(coord); if(!a){a=new Set();coordFiles.set(coord,a);} a.add(g.fi);
     const k6=seg[0]+"/"+seg[1]; let b=prefix6Files.get(k6); if(!b){b=new Set();prefix6Files.set(k6,b);} b.add(g.fi);
     let c=prefix3Files.get(seg[0]); if(!c){c=new Set();prefix3Files.set(seg[0],c);} c.add(g.fi);
@@ -926,6 +938,19 @@ const ACTIONS={ tab:{name:"Next Target",def:"Tab"}, zoomIn:{name:"Zoom In",def:"
   queue:{name:"Queue",def:"q2"}, delegate:{name:"Delegate",def:"u"},
   mvDown:{name:"Down",def:""}, mvTurnL:{name:"Turn Left",def:""}, mvTurnR:{name:"Turn Right",def:""}, mvUp:{name:"Up",def:""} };
 const BINDS={}; for(const k in ACTIONS) BINDS[k]=ACTIONS[k].def;
+/* The plane's key table — the ONE source for what the walk keys
+   are: the frame loop's plane branch, the keydown preventDefault
+   list, and the plane legend bar all read this table, so the
+   legend printed on screen cannot drift from the keys that fire.
+   (In flight these same keys fly the camera — F is forward there,
+   a line-step here; the legend swaps with the mode, see
+   syncModeChrome.) */
+const PLANE_KEYS={left:["w","ArrowLeft"],right:["e","ArrowRight"],up:["f","ArrowUp"],down:["a","ArrowDown"]};
+const PLANE_DIRS={left:[-1,0],right:[1,0],up:[0,-1],down:[0,1]};
+const PLANE_KEYLIST=Object.values(PLANE_KEYS).flat();
+function planeWalk(dx,dy){ if(S.level!==4) return;
+  if(dx<0) S.px=Math.max(0,S.px-1); else if(dx>0) S.px=S.px+1;
+  if(dy<0) S.py=Math.max(0,S.py-1); else if(dy>0) S.py=Math.min((S.plane||[]).length-1,S.py+1); }
 let rebindMode=false, rebindSlot=null;
 function showMsg(t){const m=document.getElementById("msg");m.textContent=t;m.style.opacity=1;S.msgT=performance.now();}
 function cast(label,ms,done){ S.casting={label,until:performance.now()+ms,t0:performance.now(),done};
@@ -1013,6 +1038,20 @@ function enterLevel(dist){ S.vel=[0,0,0]; S.throttle=0; S.wheelAcc=0; S.yaw=0;S.
    are reachable with a real cursor. Re-capture is unchanged — the
    existing gesture: click the canvas at a flight level. */
 function releaseCapture(){ if(document.pointerLockElement&&document.exitPointerLock) document.exitPointerLock(); }
+/* An unpopulated coordinate, rendered as what it is: a place.
+   Phext is sparse by design and empty addresses stay addressable
+   (Will, 2026-12-17: "don't worry about collapsing empty ones:
+   that's intentional") — the room is empty, it keeps its address,
+   and the write affordance in the footer is one click from here.
+   A fetch failure is never rendered as plane text. */
+function emptyPlaneLines(ref,g){
+  return ["", "", "scroll "+ref.coord+" in "+g.name, "",
+    "no scroll lives at this address yet.",
+    "an empty coordinate is a place, not an error —",
+    "this room is yours to write.",
+    "✎ write below (or press Enter) opens the editor at this exact address."];
+}
+function openEditor(){ const a=document.getElementById("planeedit"); if(a&&a.href) window.open(a.href,"_blank","noopener"); }
 async function enterPlane(){
   releaseCapture();
   const ref=S.planet, g=S.gal;
@@ -1022,6 +1061,7 @@ async function enterPlane(){
   try{
     const rec=await fetchBody(g.name, ref.coord);
     if(S.level!==4||S.planet!==ref) return;
+    ref.empty=false;
     ref.title=rec.title;
     const lines=[]; lines.push(rec.title||""); lines.push("");
     lines.push("scroll "+ref.coord+" in "+g.name); lines.push("");
@@ -1031,7 +1071,11 @@ async function enterPlane(){
        S.plane carries the scroll's own text only — the tagline renders
        in the #planefoot footer, where it cannot be mistaken for it. */
     S.plane=lines;
-  }catch(e){ if(S.level===4) S.plane=["could not fetch "+ref.coord+": "+e.message]; }
+  }catch(e){ if(S.level!==4||S.planet!==ref) return;
+    if(e.notFound||e.status===404){ ref.empty=true; ref.title=""; S.plane=emptyPlaneLines(ref,g); }
+    else { ref.empty=false; S.plane=["", "", "scroll "+ref.coord+" in "+g.name, "",
+      "(this scroll could not be loaded just now — the address stands; step out and back to retry)"]; }
+  }
 }
 function wrap(t,n){const out=[];let cur="";for(const w of String(t).split(/\s+/)){if((cur+" "+w).trim().length>n){out.push(cur.trim());cur=w;}else cur+=" "+w;}if(cur.trim())out.push(cur.trim());return out.length?out:[""];}
 function travelTo(fi,coord){
@@ -1099,11 +1143,16 @@ async function openRead(ref){
     ref.title=rec.title;
     document.getElementById("readtitle").textContent=rec.title||"(untitled scroll)";
     document.getElementById("readbody").textContent=rec.text;
-  }catch(e){ document.getElementById("readbody").textContent="could not fetch this scroll: "+e.message; }
+  }catch(e){ if(e.notFound||e.status===404){
+      document.getElementById("readbody").textContent="no scroll lives at this address yet — an empty coordinate is a place, not an error, and it stays addressable.";
+      const wb=document.createElement("button"); wb.textContent="✎ write a scroll at this address";
+      wb.onclick=()=>window.open("/"+stemOf(g.name)+"/#"+ref.coord,"_blank","noopener"); box.appendChild(wb);
+    } else document.getElementById("readbody").textContent="this scroll could not be loaded just now — the address stands; close and retry."; }
   /* kinship: same micro address (CH.SN.SC) anywhere — local index merged
      with the authoritative cross-phext suffix query */
   const seen=new Set([g.fi+"|"+ref.coord]);
-  const addLink=(fi,coord)=>{ if(seen.has(fi+"|"+coord)) return; seen.add(fi+"|"+coord);
+  const addLink=(fi,coord)=>{ coord=normCoord(coord); if(!coord) return;
+    if(seen.has(fi+"|"+coord)) return; seen.add(fi+"|"+coord);
     const b=document.createElement("button"); b.textContent=GAL[fi].name+" · "+coord;
     b.onclick=()=>{ travelTo(fi,coord); openRead(S.planet); }; box.appendChild(b); };
   const local=(suffix3Scrolls.get(ref.suffix)||[]);
@@ -1128,7 +1177,7 @@ async function jump(q){
     try{ const j=await fetchMatches(cs,9);
       if(!j.matches.length){ showMsg("no scroll at "+cs+" in any hosted phext"); return; }
       const m=j.matches[0], fi=GAL.findIndex(g=>g.name===m.phext);
-      travelTo(fi,m.coord); openRead(S.planet);
+      travelTo(fi,normCoord(m.coord)||m.coord); openRead(S.planet);
       showMsg("jumped to "+cs+" in "+m.phext+(j.matches.length>1?" (+"+(j.matches.length-1)+" more hold it — Inspect lists them)":"")); return;
     }catch(e){ showMsg("coordinate lookup failed: "+e.message); return; }
   }
@@ -1172,14 +1221,41 @@ function slotEl(action){
   b.onclick=()=>{ if(rebindMode){ document.querySelectorAll(".slot").forEach(e=>e.classList.remove("rebind")); b.classList.add("rebind"); rebindSlot={action,el:b}; showMsg("press a key to bind "+ACTIONS[action].name+" (esc cancels)"); } else doAction(action); };
   return b;
 }
-function refreshCaps(){ document.querySelectorAll(".slot").forEach(s=>{ const k=s.querySelector(".k"); if(k) k.textContent=capFor(s.dataset.action); }); }
-(function buildBars(){
+function refreshCaps(){ document.querySelectorAll(".slot[data-action]").forEach(s=>{ const k=s.querySelector(".k"); if(k) k.textContent=capFor(s.dataset.action); }); }
+function buildFlightBars(){
   const r2=document.createElement("div"); r2.className="bar";
   BAR2.forEach(a=>r2.appendChild(slotEl(a)));
   const r1=document.createElement("div"); r1.className="bar";
   BAR1.forEach(a=>r1.appendChild(slotEl(a)));
   barsEl.appendChild(r2); barsEl.appendChild(r1); refreshCaps();
-})();
+}
+function planeSlot(cap,name,fn){
+  const b=document.createElement("button"); b.className="slot planeslot";
+  b.innerHTML='<span class="k"></span><span class="a"></span>';
+  b.querySelector(".k").textContent=cap; b.querySelector(".a").textContent=name;
+  b.onclick=()=>{ fn(); b.blur(); };
+  return b;
+}
+function buildPlaneBar(){
+  const r=document.createElement("div"); r.className="bar";
+  r.appendChild(planeSlot(PLANE_KEYS.left[0].toUpperCase(),"Walk ◀",()=>planeWalk(-1,0)));
+  r.appendChild(planeSlot(PLANE_KEYS.right[0].toUpperCase(),"Walk ▶",()=>planeWalk(1,0)));
+  r.appendChild(planeSlot(PLANE_KEYS.up[0].toUpperCase(),"Line ▲",()=>planeWalk(0,-1)));
+  r.appendChild(planeSlot(PLANE_KEYS.down[0].toUpperCase(),"Line ▼",()=>planeWalk(0,1)));
+  r.appendChild(planeSlot("","Read",()=>{ if(S.planet) openRead(S.planet); }));
+  r.appendChild(planeSlot("✎",S.planet&&S.planet.empty?"Write Here":"Edit Scroll",()=>openEditor()));
+  r.appendChild(planeSlot("⌫","Step Back Out",()=>doZoomOut()));
+  barsEl.appendChild(r);
+}
+/* ONE legend at a time (Jonas packet, 2026-12-17): the bars render
+   the current mode's bindings and nothing else — flight slots in
+   flight, the plane bar on a plane — never both, and every cap is
+   drawn from the same tables the key handlers read (BINDS in
+   flight, PLANE_KEYS on the plane), so the legend on screen cannot
+   disagree with what the keys do in that mode. syncModeChrome
+   re-renders on every mode change. */
+function renderBars(){ barsEl.innerHTML=""; if(S.level===4) buildPlaneBar(); else buildFlightBars(); }
+renderBars();
 const rbBtn=document.getElementById("rebindbtn");
 rbBtn.onclick=()=>{ rebindMode=!rebindMode; rbBtn.textContent="REBIND: "+(rebindMode?"on":"off"); rbBtn.classList.toggle("on",rebindMode); if(!rebindMode){rebindSlot=null;document.querySelectorAll(".slot").forEach(e=>e.classList.remove("rebind"));} rbBtn.blur(); };
 /* ---------- input ---------- */
@@ -1192,11 +1268,11 @@ addEventListener("keydown",e=>{
   const k=e.key.length===1?e.key.toLowerCase():e.key;
   keys[k]=true;
   if(e.key==="Tab"){e.preventDefault();doAction("tab");}
-  else if(e.key==="Enter") doZoomIn();
+  else if(e.key==="Enter"){ if(S.level===4&&S.planet&&S.planet.empty) openEditor(); else doZoomIn(); }
   else if(e.key==="Backspace"){e.preventDefault();doZoomOut();}
   else if(e.key==="Escape") closeRead();
   else for(const a in BINDS) if(BINDS[a]===e.key||BINDS[a]===k){ if(a!=="tab"&&a!=="zoomIn"&&a!=="zoomOut") doAction(a); }
-  if(S.level===4 && ["a","w","e","f","ArrowLeft","ArrowUp","ArrowRight","ArrowDown"].includes(k)) e.preventDefault();
+  if(S.level===4 && PLANE_KEYLIST.includes(k)) e.preventDefault();
 });
 addEventListener("keyup",e=>{const k=e.key.length===1?e.key.toLowerCase():e.key;keys[k]=false;});
 const cv=document.getElementById("view"), ctx=cv.getContext("2d");
@@ -1535,7 +1611,36 @@ function drawPlane(){
 const planefootEl=document.getElementById("planefoot");
 const planeeditEl=document.getElementById("planeedit");
 let planeFootKey="", planeFootH=0;
+/* Mode chrome (Jonas packet, 2026-12-17): one place decides what
+   the mode's furniture says. On a mode change it re-renders the
+   legend bars for the new mode, swaps the hint line to the mode's
+   own text (the flight hint's "F forward" is false on a plane,
+   where F steps a line), drops the cast bar if no cast is active
+   (a mode switch never leaves #castwrap standing), and — on a
+   plane — speaks for the address actually being stood on: an
+   empty coordinate gets the write affordance, not the edit one. */
+const HINT_FLIGHT=document.getElementById("hint").textContent;
+const HINT_PLANE="on a plane: W E walk the glyphs · F A change lines (arrow keys work too) · Read opens clean text · bksp steps back out · ? keys opens the full chart";
+const PLANE_TAG=planefootEl.querySelector(".pftag").textContent;
+let uiModeKey="";
+function syncModeChrome(){
+  const onPlane=S.level===4&&S.gal&&S.planet;
+  const mode=onPlane?("plane|"+S.planet.coord+"|"+(S.planet.empty?"empty":"full")):"flight";
+  if(mode!==uiModeKey){ uiModeKey=mode;
+    renderBars();
+    document.getElementById("hint").textContent=onPlane?HINT_PLANE:HINT_FLIGHT;
+    if(!S.casting) document.getElementById("castwrap").style.display="none";
+  }
+  if(onPlane){
+    const tag=planefootEl.querySelector(".pftag");
+    const wantTag=S.planet.empty?"you are standing on an empty address: a place in the lattice, waiting for its first scroll.":PLANE_TAG;
+    if(tag.textContent!==wantTag) tag.textContent=wantTag;
+    const wantEdit=S.planet.empty?"✎ write a scroll at this address":"✎ edit this scroll in edit.phext.io";
+    if(planeeditEl.textContent!==wantEdit) planeeditEl.textContent=wantEdit;
+  }
+}
 function syncPlaneFoot(){
+  syncModeChrome();
   if(S.level===4&&S.gal&&S.planet){
     const key=S.gal.name+"|"+S.planet.coord;
     if(key!==planeFootKey){ planeFootKey=key;
@@ -1567,10 +1672,8 @@ function frame(now){
     if(p>=1){ S.trans=null; fo.style.opacity=0; } }
   if(S.level<4){ if(!S.trans){ moveCam(dt); trailSample(); } draw3D(now); }
   else {
-    if(keys["w"]||keys["ArrowLeft"]){S.px=Math.max(0,S.px-1);keys["w"]=keys["ArrowLeft"]=false;}
-    if(keys["e"]||keys["ArrowRight"]){S.px=S.px+1;keys["e"]=keys["ArrowRight"]=false;}
-    if(keys["f"]||keys["ArrowUp"]){S.py=Math.max(0,S.py-1);keys["f"]=keys["ArrowUp"]=false;}
-    if(keys["a"]||keys["ArrowDown"]){S.py=Math.min(S.plane.length-1,S.py+1);keys["a"]=keys["ArrowDown"]=false;}
+    for(const dir in PLANE_KEYS){ const ks=PLANE_KEYS[dir];
+      if(ks.some(k=>keys[k])){ planeWalk(PLANE_DIRS[dir][0],PLANE_DIRS[dir][1]); ks.forEach(k=>keys[k]=false); } }
     S.px=Math.min(S.px, Math.max(0,(S.plane[S.py]||"").length-1));
     trailPlaneSample();
     drawPlane();
